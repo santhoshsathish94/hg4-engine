@@ -345,7 +345,8 @@ static int cpu_op_attn_paged(const hg4_op_desc_t *op) {
 
             float max_score = -INFINITY;
             float sum_exp = 0.0f;
-            for (int32_t t = 0; t < kv_len; ++t) {
+            int32_t t_end = op->ip[3] ? ((cur_pos + 1 < kv_len) ? (cur_pos + 1) : kv_len) : kv_len;
+            for (int32_t t = 0; t < t_end; ++t) {
                 if (t > cur_pos) continue;
                 const float *kh = k_cache + ((int64_t)t * n_head_kv + h_kv) * head_dim;
                 const float *vh = v_cache + ((int64_t)t * n_head_kv + h_kv) * head_dim;
@@ -421,6 +422,21 @@ static int cpu_op_copy(const hg4_op_desc_t *op) {
     void *dst = op->dst;
     const void *src = op->src[0];
     if (!dst || !src) return -1;
+    if (op->ip[3] == 1 && op->src[1]) {
+        float *cache = (float *)dst;
+        const float *in = (const float *)src;
+        const int32_t *pos = (const int32_t *)op->src[1];
+        int64_t kv_dim = op->ne[0];
+        int64_t M = op->ne[1] > 0 ? op->ne[1] : 1;
+        int64_t kv_cells = op->ne[2] > 0 ? op->ne[2] : 1;
+        for (int64_t m = 0; m < M; ++m) {
+            int32_t p = pos[m];
+            if (p >= 0 && (int64_t)p < kv_cells) {
+                memcpy(cache + (int64_t)p * kv_dim, in + m * kv_dim, (size_t)kv_dim * sizeof(float));
+            }
+        }
+        return 0;
+    }
     size_t nbytes = 0;
     if (op->ip[0] > 0) {
         nbytes = (size_t)op->ip[0];

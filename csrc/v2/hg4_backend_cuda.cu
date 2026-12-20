@@ -53,10 +53,270 @@ typedef struct {
     cudaEvent_t            events[HG4_CUDA_MAX_STREAMS];
     hg4_cuda_graph_entry_t graphs[HG4_CUDA_GRAPH_CACHE];
     uint64_t               graph_rr;
+    int8_t                *d_xq;
+    float                 *d_xsc;
+    size_t                 xq_cap;
+    size_t                 xsc_cap;
 } hg4_cuda_ctx_t;
 
+static int ensure_rot_scratch(hg4_cuda_ctx_t *c, size_t xq_bytes, size_t xsc_bytes) {
+    if (xq_bytes > c->xq_cap) {
+        if (c->d_xq) cudaFree(c->d_xq);
+        c->d_xq = NULL;
+        c->xq_cap = 0;
+        size_t alloc_sz = xq_bytes < (1u << 20) ? (1u << 20) : xq_bytes;
+        if (cudaMalloc(&c->d_xq, alloc_sz) != cudaSuccess) return -1;
+        c->xq_cap = alloc_sz;
+    }
+    if (xsc_bytes > c->xsc_cap) {
+        if (c->d_xsc) cudaFree(c->d_xsc);
+        c->d_xsc = NULL;
+        c->xsc_cap = 0;
+        size_t alloc_sz = xsc_bytes < (1u << 16) ? (1u << 16) : xsc_bytes;
+        if (cudaMalloc(&c->d_xsc, alloc_sz) != cudaSuccess) return -1;
+        c->xsc_cap = alloc_sz;
+    }
+    return 0;
+}
+
+__device__ __forceinline__ float d_fp16_u16_f32(uint16_t bits) {
+    __half h;
+    memcpy(&h, &bits, sizeof(h));
+    return __half2float(h);
+}
+
+__device__ __forceinline__ int d_lut16_lo(uint32_t pk) {
+    uint32_t n = pk & 0x0F0F0F0Fu;
+    uint32_t neg_bit = ((~n) >> 3) & 0x01010101u;
+    uint32_t mask8 = neg_bit * 0xFFu;
+    uint32_t idx3 = (n ^ mask8) & 0x07070707u;
+    uint32_t p2 = (idx3 | (idx3 >> 4)) & 0x00FF00FFu;
+    uint32_t sel = p2 | (p2 >> 8);
+    uint32_t mag4 = __byte_perm(0x2C1F1206u, 0x7F604B3Au, sel);
+    return (int)((mag4 ^ mask8) + neg_bit);
+}
+
+__device__ __forceinline__ int d_lut16_hi(uint32_t pk) {
+    return d_lut16_lo(pk >> 4);
+}
+
+__global__ void k_v2_rot_quant_f32(
+    const float * __restrict__ d_x,
+    const float * __restrict__ d_pre_diag,
+    int T, int K_orig, int K_pad,
+    int8_t * __restrict__ X_q, float * __restrict__ X_sc
+) {
+    int b = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    int nb = K_pad >> 7;
+    if (b >= nb || t >= T) return;
+
+    __shared__ float s_abs[128];
+    __shared__ int32_t s_rot[128];
+    __shared__ int32_t s_rmax[128];
+
+    int col = b * 128 + tid;
+    float x_val = (col < K_orig) ? d_x[(size_t)t * (size_t)K_orig + (size_t)col] : 0.0f;
+    float val = x_val * __ldg(&d_pre_diag[col]);
+    s_abs[tid] = fabsf(val);
+    __syncthreads();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (tid < st && s_abs[tid + st] > s_abs[tid]) s_abs[tid] = s_abs[tid + st];
+        __syncthreads();
+    }
+    float max_abs = s_abs[0];
+    if (max_abs < 1e-12f || !isfinite(max_abs)) {
+        if (tid == 0) X_sc[(size_t)t * nb + b] = 0.0f;
+        X_q[(size_t)t * K_pad + col] = 0;
+        return;
+    }
+    float in_sc = max_abs * (1.0f / 2048.0f);
+    s_rot[tid] = (int32_t)rintf(fminf(2048.0f, fmaxf(-2048.0f, val * (2048.0f / max_abs))));
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1) {
+        int grp = tid / h, k = tid & (h - 1);
+        int i0 = grp * (h << 1) + k, i1 = i0 + h;
+        int32_t a = (tid < 64) ? s_rot[i0] : 0;
+        int32_t bv = (tid < 64) ? s_rot[i1] : 0;
+        __syncthreads();
+        if (tid < 64) { s_rot[i0] = a + bv; s_rot[i1] = a - bv; }
+        __syncthreads();
+    }
+    int32_t rv = s_rot[tid];
+    s_rmax[tid] = rv < 0 ? -rv : rv;
+    __syncthreads();
+    for (int st = 64; st > 0; st >>= 1) {
+        if (tid < st && s_rmax[tid + st] > s_rmax[tid]) s_rmax[tid] = s_rmax[tid + st];
+        __syncthreads();
+    }
+    int32_t max_rot = s_rmax[0];
+    if (max_rot == 0) {
+        if (tid == 0) X_sc[(size_t)t * nb + b] = 0.0f;
+        X_q[(size_t)t * K_pad + col] = 0;
+    } else {
+        if (tid == 0) X_sc[(size_t)t * nb + b] = (in_sc * (float)max_rot) * (0.08838834764831845f / 127.0f);
+        X_q[(size_t)t * K_pad + col] = (int8_t)rintf(fminf(127.0f, fmaxf(-127.0f, (float)rv * (127.0f / (float)max_rot))));
+    }
+}
+
+__global__ void k_v2_hg4_16r_f32(
+    const uint8_t * __restrict__ tiles,
+    const uint16_t * __restrict__ scales_fp16,
+    const float * __restrict__ d_bias,
+    int R_orig, int R_pad, int K_pad,
+    const int8_t * __restrict__ X_q,
+    const float * __restrict__ X_sc,
+    float * __restrict__ d_y,
+    int T
+) {
+    int rg = blockIdx.x;
+    int t_base = blockIdx.y * 4;
+    int n_rg = R_pad >> 4;
+    if (rg >= n_rg || t_base >= T) return;
+
+    int tblk = (t_base + 4 <= T) ? 4 : (T - t_base);
+    int warp_id = threadIdx.x >> 5;
+    int lane    = threadIdx.x & 31;
+    int r       = lane & 15;
+    int sub     = lane >> 4;
+    int nb      = K_pad >> 7;
+
+    const uint8_t  *wt  = tiles + (size_t)rg * (size_t)nb * 1024u;
+    const uint16_t *wsc = scales_fp16 + (size_t)rg * (size_t)nb * 16;
+
+    float vs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = warp_id; b < nb; b += 8) {
+        const uint32_t *wb32 = reinterpret_cast<const uint32_t *>(wt + (size_t)b * 1024u);
+        float ws = d_fp16_u16_f32(__ldg(&wsc[b * 16 + r]));
+        int acc[4] = {0, 0, 0, 0};
+
+        if (tblk == 1) {
+            const int2 *xp2 = reinterpret_cast<const int2 *>(X_q + (size_t)t_base * K_pad + b * 128);
+            int acc0 = 0;
+            #pragma unroll
+            for (int it = 0; it < 8; it++) {
+                uint32_t pk = __ldg(&wb32[it * 32 + lane]);
+                int s = (it << 1) + sub;
+                int2 xv = __ldg(&xp2[s]);
+                acc0 = __dp4a(d_lut16_lo(pk), xv.x, acc0);
+                acc0 = __dp4a(d_lut16_hi(pk), xv.y, acc0);
+            }
+            acc[0] = acc0;
+        } else {
+            #pragma unroll
+            for (int it = 0; it < 8; it++) {
+                uint32_t pk = __ldg(&wb32[it * 32 + lane]);
+                int wlo = d_lut16_lo(pk);
+                int whi = d_lut16_hi(pk);
+                int s = (it << 1) + sub;
+                for (int ti = 0; ti < tblk; ti++) {
+                    const int *xp = reinterpret_cast<const int *>(X_q + (size_t)(t_base + ti) * K_pad + b * 128);
+                    int2 xv = __ldg(reinterpret_cast<const int2 *>(&xp[2 * s]));
+                    acc[ti] = __dp4a(wlo, xv.x, acc[ti]);
+                    acc[ti] = __dp4a(whi, xv.y, acc[ti]);
+                }
+            }
+        }
+        for (int ti = 0; ti < tblk; ti++) {
+            int sum32 = acc[ti] + __shfl_xor_sync(0xffffffffu, acc[ti], 16);
+            if (sub == 0) vs[ti] += (float)sum32 * (ws * X_sc[(size_t)(t_base + ti) * nb + b]);
+        }
+    }
+
+    __shared__ float smem[8][4][16];
+    if (sub == 0) {
+        for (int ti = 0; ti < tblk; ti++) smem[warp_id][ti][r] = vs[ti];
+    }
+    __syncthreads();
+
+    if (warp_id == 0 && sub == 0) {
+        int out_r = rg * 16 + r;
+        if (out_r < R_orig) {
+            float b_add = d_bias ? d_bias[out_r] : 0.0f;
+            for (int ti = 0; ti < tblk; ti++) {
+                float tot = (smem[0][ti][r] + smem[1][ti][r] + smem[2][ti][r] + smem[3][ti][r]) +
+                            (smem[4][ti][r] + smem[5][ti][r] + smem[6][ti][r] + smem[7][ti][r]) + b_add;
+                d_y[(size_t)(t_base + ti) * (size_t)R_orig + (size_t)out_r] = tot;
+            }
+        }
+    }
+}
+
+__global__ void k_v2_hg4_16r_embed(
+    const uint8_t * __restrict__ tiles,
+    const uint16_t * __restrict__ scales_fp16,
+    const float * __restrict__ pd,
+    const int32_t * __restrict__ token_ids,
+    int T, int K_pad, int V,
+    float * __restrict__ out
+) {
+    int b = blockIdx.x;
+    int t = blockIdx.y;
+    int tid = threadIdx.x;
+    int nb = K_pad >> 7;
+    if (b >= nb || t >= T) return;
+
+    int row = token_ids[t];
+    int col = b * 128 + tid;
+    if (row < 0 || (V > 0 && row >= V)) {
+        out[(size_t)t * K_pad + col] = 0.0f;
+        return;
+    }
+    int rg = row >> 4;
+    int r_in = row & 15;
+
+    __shared__ float s_w[128];
+    if (tid < 16) {
+        int it = tid >> 1;
+        int sub = tid & 1;
+        int lane = (sub << 4) | r_in;
+        const uint32_t *wb32 = reinterpret_cast<const uint32_t *>(tiles + ((size_t)rg * nb + b) * 1024u);
+        float ws = d_fp16_u16_f32(__ldg(&scales_fp16[((size_t)rg * nb + b) * 16 + r_in]));
+        uint32_t pk = __ldg(&wb32[it * 32 + lane]);
+        int wlo = d_lut16_lo(pk);
+        int whi = d_lut16_hi(pk);
+        int s = (it << 1) + sub;
+        const int8_t *plo = reinterpret_cast<const int8_t *>(&wlo);
+        const int8_t *phi = reinterpret_cast<const int8_t *>(&whi);
+        s_w[s * 8 + 0] = (float)plo[0] * ws;
+        s_w[s * 8 + 1] = (float)plo[1] * ws;
+        s_w[s * 8 + 2] = (float)plo[2] * ws;
+        s_w[s * 8 + 3] = (float)plo[3] * ws;
+        s_w[s * 8 + 4] = (float)phi[0] * ws;
+        s_w[s * 8 + 5] = (float)phi[1] * ws;
+        s_w[s * 8 + 6] = (float)phi[2] * ws;
+        s_w[s * 8 + 7] = (float)phi[3] * ws;
+    }
+    __syncthreads();
+
+    for (int h = 1; h < 128; h <<= 1) {
+        int grp = tid / h, k = tid & (h - 1);
+        int i0 = grp * (h << 1) + k, i1 = i0 + h;
+        float a = (tid < 64) ? s_w[i0] : 0.0f;
+        float bv = (tid < 64) ? s_w[i1] : 0.0f;
+        __syncthreads();
+        if (tid < 64) { s_w[i0] = a + bv; s_w[i1] = a - bv; }
+        __syncthreads();
+    }
+    out[(size_t)t * K_pad + col] = s_w[tid] * 0.08838834764831845f * __ldg(&pd[col]);
+}
+
+__global__ void k_v2_kv_scatter(
+    float * __restrict__ cache,
+    const float * __restrict__ src,
+    const int32_t * __restrict__ pos,
+    int64_t kv_dim, int64_t M, int64_t kv_cells
+) {
+    int64_t d = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t m = blockIdx.y;
+    if (d >= kv_dim || m >= M) return;
+    int32_t p = pos[m];
+    if (p >= 0 && (int64_t)p < kv_cells) {
+        cache[(int64_t)p * kv_dim + d] = src[m * kv_dim + d];
+    }
+}
+
 static inline cudaStream_t get_stream(hg4_cuda_ctx_t *c, int stream_idx) {
-    if (stream_idx <= 0 || stream_idx >= HG4_CUDA_MAX_STREAMS) return 0;
+    if (stream_idx < 0 || stream_idx >= HG4_CUDA_MAX_STREAMS) stream_idx = 0;
     if (!c->streams[stream_idx]) {
         cudaStreamCreateWithFlags(&c->streams[stream_idx], cudaStreamNonBlocking);
     }
@@ -244,7 +504,8 @@ __global__ void cuda_rope_kernel(float *dst, const float *src, const int32_t *po
 __global__ void cuda_attn_paged_kernel(float *dst, const float *q, const float *k_cache,
                                        const float *v_cache, const int32_t *q_pos,
                                        int64_t head_dim, int64_t n_head, int64_t n_head_kv,
-                                       int64_t M, int32_t kv_len, int32_t q_pos_offset, float scale) {
+                                       int64_t M, int32_t kv_len, int32_t q_pos_offset, float scale,
+                                       int32_t dynamic_pos) {
     int64_t h = blockIdx.x;
     int64_t m = blockIdx.y;
     if (h >= n_head || m >= M) return;
@@ -254,6 +515,7 @@ __global__ void cuda_attn_paged_kernel(float *dst, const float *q, const float *
     const float *qh = q + (m * n_head + h) * head_dim;
     float *oh = dst + (m * n_head + h) * head_dim;
     int32_t cur_pos = q_pos ? q_pos[m] : (q_pos_offset + (int32_t)m);
+    int32_t t_end = dynamic_pos ? (cur_pos + 1 < kv_len ? cur_pos + 1 : kv_len) : kv_len;
 
     for (int64_t d = threadIdx.x; d < head_dim; d += blockDim.x) oh[d] = 0.0f;
     __syncthreads();
@@ -262,7 +524,7 @@ __global__ void cuda_attn_paged_kernel(float *dst, const float *q, const float *
     float max_score = -1e30f;
     float sum_exp = 0.0f;
 
-    for (int32_t t = 0; t < kv_len; ++t) {
+    for (int32_t t = 0; t < t_end; ++t) {
         if (t > cur_pos) continue;
         const float *kh = k_cache + ((int64_t)t * n_head_kv + h_kv) * head_dim;
         const float *vh = v_cache + ((int64_t)t * n_head_kv + h_kv) * head_dim;
@@ -405,10 +667,23 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
             int64_t M = op->ne[1] > 0 ? op->ne[1] : 1;
             int64_t V = op->ne[2];
             if (!op->dst || !op->src[0] || !op->src[1] || D <= 0) return -1;
-            dim3 block(256, 1, 1);
-            dim3 grid((unsigned int)((D + 255) / 256), (unsigned int)M, 1);
-            cuda_embed_kernel<<<grid, block, 0, s>>>(
-                (float *)op->dst, (const int32_t *)op->src[0], op->src[1], D, M, V, op->dtype);
+            if (op->dtype == HG4_DTYPE_HG4R && op->ip[2] == 128) {
+                const uint8_t *blob = (const uint8_t *)op->src[1];
+                int K_pad = (int)((D + 127) & ~127LL);
+                int R_pad = (int)((V + 15) & ~15LL);
+                size_t nb = (size_t)(K_pad >> 7);
+                const float    *pd     = (const float *)(blob + 28u);
+                const uint16_t *scales = (const uint16_t *)(blob + 28u + (size_t)K_pad * 4u);
+                const uint8_t  *tiles  = (const uint8_t *)(blob + 28u + (size_t)K_pad * 4u + (size_t)R_pad * nb * 2u);
+                dim3 grid((unsigned int)nb, (unsigned int)M, 1);
+                k_v2_hg4_16r_embed<<<grid, 128, 0, s>>>(
+                    tiles, scales, pd, (const int32_t *)op->src[0], (int)M, K_pad, (int)V, (float *)op->dst);
+            } else {
+                dim3 block(256, 1, 1);
+                dim3 grid((unsigned int)((D + 255) / 256), (unsigned int)M, 1);
+                cuda_embed_kernel<<<grid, block, 0, s>>>(
+                    (float *)op->dst, (const int32_t *)op->src[0], op->src[1], D, M, V, op->dtype);
+            }
             break;
         }
         case HG4_OP_RMSNORM: {
@@ -437,11 +712,29 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
             int64_t M = op->ne[1] > 0 ? op->ne[1] : 1;
             int64_t K = op->ne[2];
             if (!op->dst || !op->src[0] || !op->src[1] || N <= 0 || K <= 0 || (K % 16) != 0) return -1;
-            dim3 block(16, 16, 1);
-            dim3 grid((unsigned int)((N + 15) / 16), (unsigned int)((M + 15) / 16), 1);
-            cuda_matmul_hg4r_kernel<<<grid, block, 0, s>>>(
-                (float *)op->dst, (const float *)op->src[0], (const uint8_t *)op->src[1],
-                (const float *)op->src[2], N, M, K);
+            if (op->ip[0] == 128) {
+                int K_pad = (int)((K + 127) & ~127LL);
+                int R_pad = (int)((N + 15) & ~15LL);
+                size_t nb = (size_t)(K_pad >> 7);
+                if (ensure_rot_scratch(c, (size_t)M * (size_t)K_pad, (size_t)M * nb * sizeof(float)) != 0) return -1;
+                const uint8_t  *blob   = (const uint8_t *)op->src[1];
+                const float    *pd     = (const float *)(blob + 28u);
+                const uint16_t *scales = (const uint16_t *)(blob + 28u + (size_t)K_pad * 4u);
+                const uint8_t  *tiles  = (const uint8_t *)(blob + 28u + (size_t)K_pad * 4u + (size_t)R_pad * nb * 2u);
+                dim3 qg((unsigned int)nb, (unsigned int)M, 1);
+                k_v2_rot_quant_f32<<<qg, 128, 0, s>>>(
+                    (const float *)op->src[0], pd, (int)M, (int)K, K_pad, c->d_xq, c->d_xsc);
+                dim3 mg((unsigned int)(R_pad >> 4), (unsigned int)((M + 3) / 4), 1);
+                k_v2_hg4_16r_f32<<<mg, 256, 0, s>>>(
+                    tiles, scales, (const float *)op->src[2], (int)N, R_pad, K_pad,
+                    c->d_xq, c->d_xsc, (float *)op->dst, (int)M);
+            } else {
+                dim3 block(16, 16, 1);
+                dim3 grid((unsigned int)((N + 15) / 16), (unsigned int)((M + 15) / 16), 1);
+                cuda_matmul_hg4r_kernel<<<grid, block, 0, s>>>(
+                    (float *)op->dst, (const float *)op->src[0], (const uint8_t *)op->src[1],
+                    (const float *)op->src[2], N, M, K);
+            }
             break;
         }
         case HG4_OP_ROPE: {
@@ -474,7 +767,7 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
             cuda_attn_paged_kernel<<<grid, 256, 0, s>>>(
                 (float *)op->dst, (const float *)op->src[0], (const float *)op->src[1],
                 (const float *)op->src[2], (const int32_t *)op->src[3],
-                head_dim, n_head, n_head_kv, M, kv_len, q_pos_offset, scale);
+                head_dim, n_head, n_head_kv, M, kv_len, q_pos_offset, scale, op->ip[3]);
             break;
         }
         case HG4_OP_SWIGLU: {
@@ -495,6 +788,16 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
         }
         case HG4_OP_COPY: {
             if (!op->dst || !op->src[0]) return -1;
+            if (op->ip[3] == 1 && op->src[1]) {
+                int64_t kv_dim = op->ne[0];
+                int64_t M = op->ne[1] > 0 ? op->ne[1] : 1;
+                int64_t kv_cells = op->ne[2] > 0 ? op->ne[2] : 1;
+                dim3 grid((unsigned int)((kv_dim + 255) / 256), (unsigned int)M, 1);
+                k_v2_kv_scatter<<<grid, 256, 0, s>>>(
+                    (float *)op->dst, (const float *)op->src[0], (const int32_t *)op->src[1],
+                    kv_dim, M, kv_cells);
+                break;
+            }
             size_t nbytes = 0;
             if (op->ip[0] > 0) {
                 nbytes = (size_t)op->ip[0];
@@ -705,6 +1008,9 @@ extern "C" int hg4_backend_cuda_init(int dev, hg4_backend_t *out) {
 extern "C" void hg4_backend_cuda_free(hg4_backend_t *be) {
     if (!be || !be->ctx) return;
     hg4_cuda_ctx_t *c = (hg4_cuda_ctx_t *)be->ctx;
+    cudaSetDevice(c->dev);
+    if (c->d_xq)  { cudaFree(c->d_xq);  c->d_xq = NULL; }
+    if (c->d_xsc) { cudaFree(c->d_xsc); c->d_xsc = NULL; }
     cudaSetDevice(c->dev);
     for (int i = 0; i < HG4_CUDA_GRAPH_CACHE; ++i) {
         if (c->graphs[i].in_use) free_graph_entry(&c->graphs[i]);

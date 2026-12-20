@@ -67,7 +67,7 @@ int hg4_pool_init(hg4_memory_pool_t *p, const hg4_model_t *m, uint32_t kv_cap,
         return -1;
     }
 
-    size_t kv_bytes   = (size_t)lyr_n * (size_t)kv_cap * (size_t)p->kv_dim * sizeof(uint16_t);
+    size_t kv_bytes   = (size_t)lyr_n * (size_t)kv_cap * (size_t)p->kv_dim * sizeof(float);
     size_t conv_bytes = (size_t)p->rs_cap * (size_t)p->rs_conv_bytes;
     size_t ssm_bytes  = (size_t)p->rs_cap * (size_t)p->rs_ssm_bytes;
 

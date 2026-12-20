@@ -30,6 +30,7 @@ struct hg4_gctx {
     int32_t            cur_dev;
     int32_t            cur_layer;
     uint32_t           n_tok_bucket;
+    int32_t            group_size;
     uintptr_t          next_ptr;
 };
 
@@ -66,6 +67,114 @@ static uint32_t bucket_tokens(uint32_t n) {
     return n;
 }
 
+typedef struct {
+    const void *host_ptr;
+    void       *dev_ptr;
+    int32_t     dev;
+} hg4_wcache_entry_t;
+
+#define HG4_WCACHE_CAP 4096
+static hg4_wcache_entry_t g_wcache[HG4_WCACHE_CAP];
+static int g_wcache_n = 0;
+
+typedef struct {
+    void  *base;
+    size_t cap;
+    size_t used;
+    void  *d_tok;
+    void  *d_pos;
+    size_t tok_cap;
+} hg4_dev_arena_t;
+
+static hg4_dev_arena_t g_arenas[HG4_MAX_DEV];
+
+static int is_gpu_backend(const hg4_backend_t *be) {
+    if (!be || !be->name || !be->i || !be->i->alloc_buf || !be->i->copy_async) return 0;
+    return (strcmp(be->name, "cuda") == 0 || strcmp(be->name, "hip") == 0 ||
+            strcmp(be->name, "metal") == 0 || strcmp(be->name, "vulkan") == 0);
+}
+
+static const void *resolve_weight(hg4_gctx *g, const hg4_tensor_t *w, int32_t dev) {
+    if (!w || !w->data) return NULL;
+    if (!g || !g->pool || !g->pool->backends || dev < 0 || dev >= g->pool->n_be) return w->data;
+    const hg4_backend_t *be = &g->pool->backends[dev];
+    if (!is_gpu_backend(be)) return w->data;
+
+    for (int i = 0; i < g_wcache_n; ++i) {
+        if (g_wcache[i].host_ptr == w->data && g_wcache[i].dev == dev) {
+            return g_wcache[i].dev_ptr;
+        }
+    }
+    size_t nb = (size_t)w->nbytes;
+    if (nb == 0) return w->data;
+    void *dptr = be->i->alloc_buf(be->ctx, nb, 64u, 0);
+    if (!dptr) return NULL;
+    if (be->i->copy_async(be->ctx, dptr, w->data, nb, HG4_CPY_H2D, 0) != 0) {
+        be->i->free_buf(be->ctx, dptr);
+        return NULL;
+    }
+    if (g_wcache_n < HG4_WCACHE_CAP) {
+        g_wcache[g_wcache_n].host_ptr = w->data;
+        g_wcache[g_wcache_n].dev_ptr  = dptr;
+        g_wcache[g_wcache_n].dev      = dev;
+        g_wcache_n++;
+    }
+    return dptr;
+}
+
+static void *arena_alloc(hg4_gctx *g, int32_t dev, size_t nbytes, int *owned_out) {
+    *owned_out = 0;
+    if (!g || !g->pool || !g->pool->backends || dev < 0 || dev >= g->pool->n_be) {
+        g->next_ptr += 256u;
+        return (void *)g->next_ptr;
+    }
+    const hg4_backend_t *be = &g->pool->backends[dev];
+    if (is_gpu_backend(be)) {
+        hg4_dev_arena_t *a = &g_arenas[dev];
+        size_t need = a->used + nbytes;
+        if (need > a->cap) {
+            size_t new_cap = a->cap ? a->cap : (256u * 1024u * 1024u);
+            while (new_cap < need) new_cap *= 2u;
+            if (!a->base) {
+                a->base = be->i->alloc_buf(be->ctx, new_cap, 256u, 0);
+                if (!a->base) return NULL;
+                a->cap = new_cap;
+            } else {
+                /* Fallback single alloc if arena overflowed */
+                void *p = be->i->alloc_buf(be->ctx, nbytes, 64u, 0);
+                *owned_out = (p != NULL);
+                return p;
+            }
+        }
+        void *p = (uint8_t *)a->base + a->used;
+        a->used += (nbytes + 255u) & ~(size_t)255u;
+        return p;
+    }
+    if (be->i && be->i->alloc_buf) {
+        void *p = be->i->alloc_buf(be->ctx, nbytes, 64u, 0);
+        *owned_out = (p != NULL);
+        return p;
+    }
+    g->next_ptr += 256u;
+    return (void *)g->next_ptr;
+}
+
+static const void *batch_tok_ptr(hg4_gctx *g, int32_t dev) {
+    if (!g || !g->batch) return NULL;
+    if (!g->pool || !g->pool->backends || dev < 0 || dev >= g->pool->n_be) return g->batch->tok;
+    const hg4_backend_t *be = &g->pool->backends[dev];
+    if (!is_gpu_backend(be)) return g->batch->tok;
+    return g_arenas[dev].d_tok;
+}
+
+static const void *batch_pos_ptr(hg4_gctx *g, int32_t dev) {
+    if (!g || !g->batch) return NULL;
+    if (!g->pool || !g->pool->backends || dev < 0 || dev >= g->pool->n_be) return g->batch->pos;
+    const hg4_backend_t *be = &g->pool->backends[dev];
+    if (!is_gpu_backend(be)) return g->batch->pos;
+    return g_arenas[dev].d_pos;
+}
+
 static hg4_gval_t *alloc_val(hg4_gctx *g, int32_t dev, int64_t ne0, int64_t ne1,
                              int64_t ne2, int64_t ne3, uint32_t dtype) {
     if (!g || g->n_vals >= g->cap_vals) return NULL;
@@ -75,14 +184,7 @@ static hg4_gval_t *alloc_val(hg4_gctx *g, int32_t dev, int64_t ne0, int64_t ne1,
                  * (size_t)(ne2 > 0 ? ne2 : 1) * (size_t)(ne3 > 0 ? ne3 : 1);
     size_t nbytes = ((elems * 4u + 63u) & ~(size_t)63u);
     if (nbytes < 256u) nbytes = 256u;
-    if (g->pool && g->pool->backends && dev >= 0 && dev < g->pool->n_be &&
-        g->pool->backends[dev].i && g->pool->backends[dev].i->alloc_buf) {
-        v->ptr = g->pool->backends[dev].i->alloc_buf(g->pool->backends[dev].ctx, nbytes, 64u, 0);
-        v->owned = (v->ptr != NULL);
-    } else {
-        g->next_ptr += 256u;
-        v->ptr = (void *)g->next_ptr;
-    }
+    v->ptr   = arena_alloc(g, dev, nbytes, &v->owned);
     v->dev   = dev;
     v->ne[0] = ne0;
     v->ne[1] = ne1;
@@ -127,7 +229,7 @@ void *hg4_g_norm(hg4_gctx *g, void *x_ptr, const hg4_tensor_t *w, float eps) {
     if (!op) return NULL;
     op->dst    = out->ptr;
     op->src[0] = x->ptr;
-    op->src[1] = w ? w->data : NULL;
+    op->src[1] = resolve_weight(g, w, g->cur_dev);
     memcpy(op->ne, out->ne, sizeof(op->ne));
     op->dtype  = out->dtype;
     op->fp[0]  = eps;
@@ -146,21 +248,23 @@ void *hg4_g_linear(hg4_gctx *g, void *x_ptr, const hg4_tensor_t *w, const hg4_te
         dt = w->dtype;
         if (w->dtype == HG4_DTYPE_HG4R)      mop = HG4_OP_MATMUL_HG4R;
         else if (w->dtype == HG4_DTYPE_HG2R) mop = HG4_OP_MATMUL_HG2R;
-        if (w->ne[1] > 0)      out_dim = w->ne[1];
-        else if (w->ne[0] > 0) out_dim = w->ne[0];
+        if (w->ne[1] == x->ne[0] && w->ne[0] > 0)      out_dim = w->ne[0];
+        else if (w->ne[0] == x->ne[0] && w->ne[1] > 0) out_dim = w->ne[1];
+        else if (w->ne[0] > 0)                         out_dim = w->ne[0];
     }
 
-    hg4_gval_t *out = alloc_val(g, g->cur_dev, out_dim, x->ne[1], x->ne[2], x->ne[3], dt);
+    hg4_gval_t *out = alloc_val(g, g->cur_dev, out_dim, x->ne[1], x->ne[2], x->ne[3], HG4_DTYPE_RAW0_F32);
     if (!out) return NULL;
     hg4_op_desc_t *op = push_op(g, mop, g->cur_dev);
     if (!op) return NULL;
     op->dst    = out->ptr;
     op->src[0] = x->ptr;
-    op->src[1] = w ? w->data : NULL;
-    op->src[2] = b ? b->data : NULL;
+    op->src[1] = resolve_weight(g, w, g->cur_dev);
+    op->src[2] = resolve_weight(g, b, g->cur_dev);
     memcpy(op->ne, out->ne, sizeof(op->ne));
     op->ne[2]  = x->ne[0];
     op->dtype  = dt;
+    op->ip[0]  = g->group_size > 0 ? g->group_size : 16;
     return out;
 }
 
@@ -174,7 +278,7 @@ void *hg4_g_rope(hg4_gctx *g, void *x_ptr, int il) {
     if (!op) return NULL;
     op->dst    = out->ptr;
     op->src[0] = x->ptr;
-    op->src[1] = g->batch ? g->batch->pos : NULL;
+    op->src[1] = batch_pos_ptr(g, g->cur_dev);
     int64_t hd = (g->m && g->m->n_head > 0) ? (int64_t)(g->m->n_embd / g->m->n_head) : x->ne[0];
     if (hd <= 0) hd = x->ne[0];
     op->ne[0]  = hd;
@@ -196,27 +300,57 @@ void *hg4_g_attn(hg4_gctx *g, void *q_ptr, void *k_ptr, void *v_ptr, int il) {
     hg4_gval_t *v = ensure_dev(g, (hg4_gval_t *)v_ptr, g->cur_dev);
     if (!q || !k || !v) return NULL;
 
+    int64_t ahd = (g->m && g->m->n_head > 0) ? (int64_t)(g->m->n_embd / g->m->n_head) : q->ne[0];
+    if (ahd <= 0) ahd = q->ne[0];
+    int64_t n_head    = (g->m && g->m->n_head > 0) ? (int64_t)g->m->n_head : 1;
+    int64_t n_head_kv = (g->m && g->m->n_head_kv > 0) ? (int64_t)g->m->n_head_kv : n_head;
+    int64_t kv_dim    = n_head_kv * ahd;
+    const void *pos_p = batch_pos_ptr(g, g->cur_dev);
+
+    const void *k_cache_p = k->ptr;
+    const void *v_cache_p = v->ptr;
+    int32_t kv_len        = (int32_t)(k->ne[1] > 0 ? k->ne[1] : 1);
+    int32_t dyn_pos       = 0;
+
+    if (g->pool && g->pool->k[g->cur_dev] && g->pool->v[g->cur_dev] && g->pool->kv_cap > 0 && pos_p) {
+        size_t layer_floats = (size_t)g->pool->kv_cap * (size_t)kv_dim;
+        float *kl = (float *)g->pool->k[g->cur_dev] + (size_t)il * layer_floats;
+        float *vl = (float *)g->pool->v[g->cur_dev] + (size_t)il * layer_floats;
+
+        hg4_op_desc_t *ck = push_op(g, HG4_OP_COPY, g->cur_dev);
+        hg4_op_desc_t *cv = push_op(g, HG4_OP_COPY, g->cur_dev);
+        if (!ck || !cv) return NULL;
+        ck->dst = kl; ck->src[0] = k->ptr; ck->src[1] = pos_p;
+        ck->ne[0] = kv_dim; ck->ne[1] = k->ne[1]; ck->ne[2] = g->pool->kv_cap; ck->ip[3] = 1;
+        cv->dst = vl; cv->src[0] = v->ptr; cv->src[1] = pos_p;
+        cv->ne[0] = kv_dim; cv->ne[1] = v->ne[1]; cv->ne[2] = g->pool->kv_cap; cv->ip[3] = 1;
+
+        k_cache_p = kl;
+        v_cache_p = vl;
+        kv_len    = (int32_t)g->pool->kv_cap;
+        dyn_pos   = 1;
+    }
+
     hg4_gval_t *out = alloc_val(g, g->cur_dev, q->ne[0], q->ne[1], q->ne[2], q->ne[3], q->dtype);
     if (!out) return NULL;
     hg4_op_desc_t *op = push_op(g, HG4_OP_ATTN_PAGED, g->cur_dev);
     if (!op) return NULL;
     op->dst    = out->ptr;
     op->src[0] = q->ptr;
-    op->src[1] = k->ptr;
-    op->src[2] = v->ptr;
-    int64_t ahd = (g->m && g->m->n_head > 0) ? (int64_t)(g->m->n_embd / g->m->n_head) : q->ne[0];
-    if (ahd <= 0) ahd = q->ne[0];
-    op->src[3] = g->batch ? g->batch->pos : NULL;
+    op->src[1] = k_cache_p;
+    op->src[2] = v_cache_p;
+    op->src[3] = pos_p;
     op->ne[0]  = ahd;
-    op->ne[1]  = (g->m && g->m->n_head > 0) ? (int64_t)g->m->n_head : 1;
-    op->ne[2]  = (g->m && g->m->n_head_kv > 0) ? (int64_t)g->m->n_head_kv : op->ne[1];
+    op->ne[1]  = n_head;
+    op->ne[2]  = n_head_kv;
     op->ne[3]  = q->ne[1] > 0 ? q->ne[1] : 1;
     op->dtype  = out->dtype;
-    op->ip[0]  = (int32_t)(k->ne[1] > 0 ? k->ne[1] : 1);
+    op->ip[0]  = kv_len;
     op->ip[1]  = (g->m && g->m->layer_types && (uint32_t)il < g->m->n_layer)
                      ? (int32_t)g->m->layer_types[il]
                      : (int32_t)HG4_LYR_ATTN;
     op->ip[2]  = il;
+    op->ip[3]  = dyn_pos;
     return out;
 }
 
@@ -435,6 +569,13 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
 
     const hg4_arch_t *arch = hg4_find_arch(m->arch);
     if (!arch || !arch->build_layer) return -1;
+    if (arch->load) {
+        static const hg4_model_t *s_loaded_m = NULL;
+        if (s_loaded_m != m) {
+            if (arch->load((hg4_model_t *)m) != 0) return -1;
+            s_loaded_m = m;
+        }
+    }
 
     hg4_gctx g;
     memset(&g, 0, sizeof(g));
@@ -442,7 +583,11 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
     g.pool         = pool;
     g.batch        = b;
     g.n_tok_bucket = bucket_tokens(b->n);
-    g.cap_ops      = 64 + (int)m->n_layer * 32;
+    g.group_size   = 16;
+    const hg4_kv_t *gskv = hg4_model_kv(m, "hg4.group_size");
+    if (gskv && gskv->type == HG4_KV_U64 && gskv->v.u64 > 0) g.group_size = (int32_t)gskv->v.u64;
+    else if (gskv && gskv->type == HG4_KV_U32 && gskv->v.u64 > 0) g.group_size = (int32_t)gskv->v.u64;
+    g.cap_ops      = 64 + (int)m->n_layer * 36;
     g.cap_vals     = g.cap_ops * 2;
     g.next_ptr     = 0x10000u;
 
@@ -458,10 +603,34 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
 
     assign_layer_devices(m, pool->n_be, g.layer_dev);
 
+    /* Reset per-device GPU arenas and upload batch tok/pos into persistent device buffers */
+    for (int d = 0; d < pool->n_be; ++d) {
+        g_arenas[d].used = 0;
+        const hg4_backend_t *be = &pool->backends[d];
+        if (is_gpu_backend(be)) {
+            size_t need_i32 = (size_t)g.n_tok_bucket * sizeof(int32_t);
+            if (need_i32 < 256u) need_i32 = 256u;
+            if (need_i32 > g_arenas[d].tok_cap) {
+                if (g_arenas[d].d_tok) be->i->free_buf(be->ctx, g_arenas[d].d_tok);
+                if (g_arenas[d].d_pos) be->i->free_buf(be->ctx, g_arenas[d].d_pos);
+                size_t cap = need_i32 < 4096u ? 4096u : need_i32;
+                g_arenas[d].d_tok = be->i->alloc_buf(be->ctx, cap, 64u, 0);
+                g_arenas[d].d_pos = be->i->alloc_buf(be->ctx, cap, 64u, 0);
+                g_arenas[d].tok_cap = (g_arenas[d].d_tok && g_arenas[d].d_pos) ? cap : 0;
+            }
+            if (b->tok && b->n > 0 && g_arenas[d].d_tok) {
+                be->i->copy_async(be->ctx, g_arenas[d].d_tok, b->tok, (size_t)b->n * sizeof(int32_t), HG4_CPY_H2D, 0);
+            }
+            if (b->pos && b->n > 0 && g_arenas[d].d_pos) {
+                be->i->copy_async(be->ctx, g_arenas[d].d_pos, b->pos, (size_t)b->n * sizeof(int32_t), HG4_CPY_H2D, 0);
+            }
+        }
+    }
+
     g.cur_dev = (m->n_layer > 0) ? g.layer_dev[0] : 0;
     const hg4_tensor_t *tok_embd = hg4_model_tensor(m, "token_embd.weight");
     int64_t embd_dim = m->n_embd > 0 ? (int64_t)m->n_embd : 64;
-    hg4_gval_t *x_val = alloc_val(&g, g.cur_dev, embd_dim, (int64_t)g.n_tok_bucket, 1, 1, HG4_DTYPE_RAW0_F16);
+    hg4_gval_t *x_val = alloc_val(&g, g.cur_dev, embd_dim, (int64_t)b->n, 1, 1, HG4_DTYPE_RAW0_F32);
     if (!x_val) {
         free(g.ops); free(g.vals); free(g.layer_dev);
         return -1;
@@ -472,12 +641,14 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
         return -1;
     }
     eop->dst    = x_val->ptr;
-    eop->src[0] = tok_embd ? tok_embd->data : NULL;
-    eop->src[1] = b->tok;
+    eop->src[0] = batch_tok_ptr(&g, g.cur_dev);
+    eop->src[1] = resolve_weight(&g, tok_embd, g.cur_dev);
     memcpy(eop->ne, x_val->ne, sizeof(eop->ne));
-    eop->dtype  = x_val->dtype;
+    eop->ne[2]  = tok_embd ? tok_embd->ne[0] : 0;
+    eop->dtype  = tok_embd ? tok_embd->dtype : HG4_DTYPE_RAW0_F32;
     eop->ip[0]  = (int32_t)b->n;
     eop->ip[1]  = (int32_t)g.n_tok_bucket;
+    eop->ip[2]  = g.group_size;
 
     void *x = x_val;
     for (uint32_t il = 0; il < m->n_layer; ++il) {
@@ -538,7 +709,25 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
         }
     }
 
-    (void)logits_out;
+    if (rc == 0 && logits_out && x && b->n > 0) {
+        hg4_gval_t *xv = (hg4_gval_t *)x;
+        size_t vocab = (size_t)(xv->ne[0] > 0 ? xv->ne[0] : 1);
+        const hg4_backend_t *be = (xv->dev >= 0 && xv->dev < pool->n_be) ? &pool->backends[xv->dev] : NULL;
+        size_t out_row = 0;
+        for (uint32_t ti = 0; ti < b->n; ++ti) {
+            int want = b->out ? (b->out[ti] != 0) : (ti == b->n - 1u);
+            if (!want) continue;
+            const float *src_row = (const float *)xv->ptr + (size_t)ti * vocab;
+            float       *dst_row = logits_out + out_row * vocab;
+            if (is_gpu_backend(be)) {
+                be->i->copy_async(be->ctx, dst_row, src_row, vocab * sizeof(float), HG4_CPY_D2H, 0);
+            } else if (xv->ptr) {
+                memcpy(dst_row, src_row, vocab * sizeof(float));
+            }
+            out_row++;
+        }
+        if (is_gpu_backend(be) && be->i->synchronize) be->i->synchronize(be->ctx, 0);
+    }
     for (int vi = 0; vi < g.n_vals; vi++) {
         if (g.vals[vi].owned && g.vals[vi].ptr) {
             int d = g.vals[vi].dev;
