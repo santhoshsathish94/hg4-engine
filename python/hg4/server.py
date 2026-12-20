@@ -1,0 +1,582 @@
+"""OpenAI-compatible HTTP/SSE server for HG4 engines."""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Iterator, Protocol
+
+from .backend import load_qwen4_engine, load_universal_engine
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+MAX_BODY_BYTES = 16 * 1024 * 1024
+
+
+class InferenceEngine(Protocol):
+    model_id: str
+    gpu_resident: bool
+    slots: int
+    prefix_cache: bool
+
+    def complete_iter(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 128,
+        temperature: float = 0.0,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+    ) -> Iterator[dict[str, Any]]: ...
+
+
+@dataclass
+class HG4ServerConfig:
+    model: str
+    host: str = "127.0.0.1"
+    port: int = 8080
+    slots: int = 32
+    prefix_cache: bool = True
+    gpus: str = "auto"
+    cors_origin: str | None = None
+    mtp: bool = True
+
+
+def _inject_tools_into_messages(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    tool_choice: Any,
+) -> list[dict[str, Any]]:
+    if not tools:
+        return messages
+    tool_block = (
+        "\n\n# Available Tools\n"
+        + json.dumps(tools, ensure_ascii=False)
+        + (f"\n# tool_choice: {json.dumps(tool_choice)}" if tool_choice is not None else "")
+        + '\nRespond with <tool_call>{"name": "<tool>", "arguments": {...}}</tool_call> when calling a tool.'
+    )
+    out = [dict(m) for m in messages]
+    if out and out[0].get("role") == "system":
+        out[0]["content"] = f"{out[0].get('content') or ''}{tool_block}"
+    else:
+        out.insert(0, {"role": "system", "content": tool_block.lstrip()})
+    return out
+
+
+def _extract_tool_calls(text: str) -> list[dict[str, Any]] | None:
+    matches = _TOOL_CALL_RE.findall(text)
+    if not matches:
+        return None
+    calls: list[dict[str, Any]] = []
+    for idx, raw in enumerate(matches):
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        name = str(obj.get("name") or "")
+        args = obj.get("arguments", {})
+        if not isinstance(args, str):
+            args = json.dumps(args, ensure_ascii=False)
+        calls.append(
+            {
+                "id": f"call_hg4_{idx}",
+                "type": "function",
+                "function": {"name": name, "arguments": args},
+            }
+        )
+    return calls or None
+
+
+def _load_qwen4_tiktoken(mdir: Path):
+    import tiktoken
+
+    mergeable: dict[bytes, int] = {}
+    for line in (mdir / "tiktoken.model").read_bytes().splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2:
+            mergeable[base64.b64decode(parts[0])] = int(parts[1])
+    tcfg = json.loads((mdir / "tokenizer_config.json").read_text(encoding="utf-8"))
+    special: dict[str, int] = {}
+    for tid_s, info in (tcfg.get("added_tokens_decoder") or {}).items():
+        special[info["content"]] = int(tid_s)
+    pat = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    enc = tiktoken.Encoding(
+        name="qwen4_hg4",
+        pat_str=pat,
+        mergeable_ranks=mergeable,
+        special_tokens=special,
+    )
+    return enc, special
+
+
+class Qwen4EngineAdapter:
+    """Native C11 + CUDA adapter for Qwen4-35B-A3B-HG4 with static prefix KV cache."""
+
+    def __init__(self, model_dir: Path, model_id: str, slots: int = 32, prefix_cache: bool = True) -> None:
+        self.model_dir = Path(model_dir).resolve()
+        self.model_id = model_id
+        self.slots = slots
+        self.prefix_cache = prefix_cache
+        self.lock = threading.Lock()
+        self.enc, self.special = _load_qwen4_tiktoken(self.model_dir)
+        self.im_start = self.special["<|im_start|>"]
+        self.im_end = self.special["<|im_end|>"]
+        self.nl = self.enc.encode("\n")
+        self.eos_ids = {self.im_end, 248044, 248046}
+
+        self.lib = load_qwen4_engine()
+        rc = self.lib.qwen4_hg4_init(str(self.model_dir).encode("utf-8"))
+        if rc != 0:
+            raise RuntimeError(f"qwen4_hg4_init failed: rc={rc}")
+        self.gpu_resident = bool(self.lib.qwen4_hg4_is_gpu_resident())
+        self.has_mtp = (os.environ.get("HG4_MTP", "1") != "0") and bool(self.lib.qwen4_hg4_has_mtp())
+        self._sys_hash: str | None = None
+        self._sys_len: int = 0
+
+    def _msg_ids(self, role: str, text: str) -> list[int]:
+        return [self.im_start] + self.enc.encode(f"{role}\n{text}", allowed_special="all") + [self.im_end] + self.nl
+
+    def complete_iter(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 128,
+        temperature: float = 0.0,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+    ) -> Iterator[dict[str, Any]]:
+        msgs = _inject_tools_into_messages(messages, tools, tool_choice)
+        with self.lock:
+            t0 = time.perf_counter_ns()
+            start_i = 0
+            prefix_hit = False
+            pr_ms = 0.0
+            if self.prefix_cache and msgs and msgs[0].get("role") == "system":
+                stxt = str(msgs[0].get("content") or "")
+                sh = hashlib.sha256(stxt.encode("utf-8")).hexdigest()[:20]
+                if self._sys_hash == sh and self._sys_len > 0:
+                    tpr0 = time.perf_counter_ns()
+                    if self.lib.qwen4_hg4_restore_prefix(self._sys_len) == self._sys_len:
+                        pr_ms = (time.perf_counter_ns() - tpr0) / 1e6
+                        start_i = 1
+                        prefix_hit = True
+                if start_i == 0:
+                    self.lib.qwen4_hg4_cache_reset()
+                    sids = self._msg_ids("system", stxt)
+                    dummy = ctypes.c_int(0)
+                    self.lib.qwen4_hg4_cache_feed_argmax(
+                        (ctypes.c_int * len(sids))(*sids), len(sids), ctypes.byref(dummy)
+                    )
+                    snap = self.lib.qwen4_hg4_save_prefix()
+                    if snap > 0:
+                        self._sys_hash = sh
+                        self._sys_len = snap
+                    start_i = 1
+            else:
+                self.lib.qwen4_hg4_cache_reset()
+
+            delta: list[int] = []
+            for m in msgs[start_i:]:
+                delta.extend(self._msg_ids(str(m.get("role") or "user"), str(m.get("content") or "")))
+            delta.extend([self.im_start] + self.enc.encode("assistant\n<think>\n\n</think>\n", allowed_special="all"))
+
+            t_pf0 = time.perf_counter_ns()
+            best = ctypes.c_int(0)
+            rc = self.lib.qwen4_hg4_cache_feed_argmax(
+                (ctypes.c_int * len(delta))(*delta), len(delta), ctypes.byref(best)
+            )
+            if rc < 0:
+                raise RuntimeError(f"prefill failed: rc={rc}")
+            pf_ms = (time.perf_counter_ns() - t_pf0) / 1e6
+            yield {
+                "event": "stage",
+                "prefix_hit": prefix_hit,
+                "prefix_restore_ms": round(pr_ms, 3),
+                "delta_tokens": len(delta),
+                "prefill_ms": round(pf_ms, 2),
+            }
+
+            t_dc0 = time.perf_counter_ns()
+            gen: list[int] = []
+            cur = int(best.value)
+            limit = max(1, min(int(max_tokens), 4096))
+            while len(gen) < limit:
+                if cur in self.eos_ids:
+                    break
+                gen.append(cur)
+                piece = self.enc.decode([cur]).replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                yield {"event": "token", "text": piece, "t_ms": round((time.perf_counter_ns() - t0) / 1e6, 2)}
+                if len(gen) >= limit:
+                    break
+                if self.has_mtp and (limit - len(gen)) >= 2:
+                    t0_o = ctypes.c_int(0)
+                    t1_o = ctypes.c_int(-1)
+                    n_acc = ctypes.c_int(0)
+                    rc = self.lib.qwen4_hg4_decode_step_mtp(
+                        cur,
+                        ctypes.c_float(temperature),
+                        ctypes.c_float(1.0),
+                        ctypes.c_uint64(0),
+                        ctypes.byref(t0_o),
+                        ctypes.byref(t1_o),
+                        ctypes.byref(n_acc),
+                    )
+                    if rc < 0:
+                        break
+                    if n_acc.value == 2:
+                        if t0_o.value in self.eos_ids:
+                            self.lib.qwen4_hg4_rollback_mtp_bonus()
+                            break
+                        gen.append(int(t0_o.value))
+                        p2 = self.enc.decode([int(t0_o.value)]).replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                        yield {"event": "token", "text": p2, "t_ms": round((time.perf_counter_ns() - t0) / 1e6, 2)}
+                        if len(gen) >= limit:
+                            self.lib.qwen4_hg4_rollback_mtp_bonus()
+                            break
+                        cur = int(t1_o.value)
+                    else:
+                        cur = int(t0_o.value)
+                else:
+                    nxt = ctypes.c_int(0)
+                    rc = self.lib.qwen4_hg4_cache_feed_argmax((ctypes.c_int * 1)(cur), 1, ctypes.byref(nxt))
+                    if rc < 0:
+                        break
+                    cur = int(nxt.value)
+
+            dc_ms = (time.perf_counter_ns() - t_dc0) / 1e6
+            tot_ms = (time.perf_counter_ns() - t0) / 1e6
+            txt = self.enc.decode(gen).replace("<|im_end|>", "").replace("<|endoftext|>", "")
+            tok_s = round(max(1, len(gen) - 1) / (dc_ms / 1000.0), 1) if dc_ms > 0.2 else 0.0
+            yield {
+                "event": "done",
+                "text": txt,
+                "meta": {
+                    "gpu_resident": self.gpu_resident,
+                    "mtp": self.has_mtp,
+                    "prefix_hit": prefix_hit,
+                    "prefix_restore_ms": round(pr_ms, 3),
+                    "delta_tokens": len(delta),
+                    "prefill_ms": round(pf_ms, 2),
+                    "decode_ms": round(dc_ms, 2),
+                    "total_ms": round(tot_ms, 2),
+                    "gen_tokens": len(gen),
+                    "decode_tok_s": tok_s,
+                    "slots": self.slots,
+                },
+            }
+
+
+class UniversalEngineAdapter:
+    """Universal C11 + CUDA adapter (`libuniversal_hg4_engine.so`)."""
+
+    def __init__(self, model_dir: Path, model_id: str, slots: int = 32, prefix_cache: bool = True, max_seq: int = 4096) -> None:
+        from tokenizers import Tokenizer
+
+        self.model_dir = Path(model_dir).resolve()
+        self.model_id = model_id
+        self.slots = slots
+        self.prefix_cache = prefix_cache
+        self.lock = threading.Lock()
+        self.tok = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
+        self.eos_id = self.tok.token_to_id("<|endoftext|>") or self.tok.token_to_id("</s>") or 2
+
+        self.lib = load_universal_engine()
+        rc = self.lib.uhg_init(str(self.model_dir).encode("utf-8"), int(max_seq))
+        if rc != 0:
+            raise RuntimeError(f"uhg_init failed: rc={rc}")
+        self.gpu_resident = bool(self.lib.uhg_is_gpu_resident())
+
+    def complete_iter(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 128,
+        temperature: float = 0.0,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+    ) -> Iterator[dict[str, Any]]:
+        msgs = _inject_tools_into_messages(messages, tools, tool_choice)
+        prompt = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in msgs) + "\nassistant:"
+        ids = self.tok.encode(prompt).ids
+        with self.lock:
+            t0 = time.perf_counter_ns()
+            self.lib.uhg_cache_reset()
+            best = ctypes.c_int(0)
+            rc = self.lib.uhg_cache_feed_argmax((ctypes.c_int * len(ids))(*ids), len(ids), ctypes.byref(best))
+            if rc < 0:
+                raise RuntimeError(f"uhg_cache_feed_argmax failed: rc={rc}")
+            pf_ms = (time.perf_counter_ns() - t0) / 1e6
+            yield {"event": "stage", "prefix_hit": False, "delta_tokens": len(ids), "prefill_ms": round(pf_ms, 2)}
+
+            gen: list[int] = []
+            cur = int(best.value)
+            limit = max(1, min(int(max_tokens), 4096))
+            while len(gen) < limit:
+                if cur == self.eos_id:
+                    break
+                gen.append(cur)
+                piece = self.tok.decode([cur])
+                yield {"event": "token", "text": piece, "t_ms": round((time.perf_counter_ns() - t0) / 1e6, 2)}
+                if len(gen) >= limit:
+                    break
+                nxt = ctypes.c_int(0)
+                rc = self.lib.uhg_cache_feed_argmax((ctypes.c_int * 1)(cur), 1, ctypes.byref(nxt))
+                if rc < 0:
+                    break
+                cur = int(nxt.value)
+
+            tot_ms = (time.perf_counter_ns() - t0) / 1e6
+            txt = self.tok.decode(gen)
+            yield {
+                "event": "done",
+                "text": txt,
+                "meta": {
+                    "gpu_resident": self.gpu_resident,
+                    "prefill_ms": round(pf_ms, 2),
+                    "total_ms": round(tot_ms, 2),
+                    "gen_tokens": len(gen),
+                    "slots": self.slots,
+                },
+            }
+
+
+def make_handler(engine: InferenceEngine, cors_origin: str | None = None) -> type[BaseHTTPRequestHandler]:
+    class HG4RequestHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _cors(self) -> None:
+            if cors_origin:
+                self.send_header("Access-Control-Allow-Origin", cors_origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._cors()
+            self.end_headers()
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self._cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/health"):
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "status": "healthy",
+                        "model": engine.model_id,
+                        "gpu_resident": engine.gpu_resident,
+                        "slots": engine.slots,
+                        "prefix_cache": engine.prefix_cache,
+                    },
+                )
+                return
+            if self.path.startswith("/v1/models"):
+                self._json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": engine.model_id,
+                                "object": "model",
+                                "owned_by": "hg4-engine",
+                            }
+                        ],
+                    },
+                )
+                return
+            self._json(404, {"error": {"message": "not_found", "type": "invalid_request_error"}})
+
+        def do_POST(self) -> None:
+            if not self.path.endswith("/chat/completions"):
+                self._json(404, {"error": {"message": "not_found", "type": "invalid_request_error"}})
+                return
+
+            try:
+                ln = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._json(400, {"error": {"message": "invalid Content-Length", "type": "invalid_request_error"}})
+                return
+            if ln < 0:
+                self._json(400, {"error": {"message": "negative Content-Length", "type": "invalid_request_error"}})
+                return
+            if ln > MAX_BODY_BYTES:
+                self._json(
+                    413,
+                    {"error": {"message": f"payload exceeds {MAX_BODY_BYTES} bytes", "type": "invalid_request_error"}},
+                )
+                return
+
+            try:
+                raw_body = self.rfile.read(ln).decode("utf-8") if ln > 0 else "{}"
+                body = json.loads(raw_body or "{}")
+                if not isinstance(body, dict):
+                    raise ValueError("JSON body must be an object")
+            except Exception as exc:
+                self._json(400, {"error": {"message": f"invalid JSON: {exc}", "type": "invalid_request_error"}})
+                return
+
+            msgs = body.get("messages") or []
+            max_tokens = int(body.get("max_tokens") or 128)
+            temperature = float(body.get("temperature") or 0.0)
+            tools = body.get("tools")
+            tool_choice = body.get("tool_choice")
+            mdl = body.get("model") or engine.model_id
+            created_ts = int(time.time())
+            cid = f"chatcmpl-{int(time.time() * 1000)}"
+
+            if body.get("stream"):
+                self.send_response(200)
+                self._cors()
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                try:
+                    for ev in engine.complete_iter(
+                        msgs,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                    ):
+                        if ev["event"] == "stage":
+                            pkt = {
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "created": created_ts,
+                                "model": mdl,
+                                "choices": [{"index": 0, "delta": {}}],
+                                "hg4_stage": ev,
+                            }
+                        elif ev["event"] == "token":
+                            pkt = {
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "created": created_ts,
+                                "model": mdl,
+                                "choices": [{"index": 0, "delta": {"content": ev["text"]}}],
+                                "t_ms": ev.get("t_ms"),
+                            }
+                        else:
+                            pkt = {
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "created": created_ts,
+                                "model": mdl,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                "hg4_metrics": ev.get("meta", {}),
+                            }
+                        self.wfile.write(f"data: {json.dumps(pkt)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                except Exception as exc:
+                    err_pkt = {"error": {"message": str(exc), "type": "internal_error"}}
+                    self.wfile.write(f"data: {json.dumps(err_pkt)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            try:
+                txt = ""
+                meta: dict[str, Any] = {}
+                for ev in engine.complete_iter(
+                    msgs,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                ):
+                    if ev["event"] == "done":
+                        txt = ev.get("text", "")
+                        meta = ev.get("meta", {})
+            except Exception as exc:
+                self._json(500, {"error": {"message": str(exc), "type": "internal_error"}})
+                return
+
+            tool_calls = _extract_tool_calls(txt) if tools else None
+            msg_obj: dict[str, Any] = {"role": "assistant", "content": None if tool_calls else txt}
+            if tool_calls:
+                msg_obj["tool_calls"] = tool_calls
+
+            self._json(
+                200,
+                {
+                    "id": cid,
+                    "object": "chat.completion",
+                    "created": created_ts,
+                    "model": mdl,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": msg_obj,
+                            "finish_reason": "tool_calls" if tool_calls else "stop",
+                        }
+                    ],
+                    "hg4_metrics": meta,
+                },
+            )
+
+    return HG4RequestHandler
+
+
+def create_http_server(
+    host: str,
+    port: int,
+    engine: InferenceEngine,
+    cors_origin: str | None = None,
+) -> ThreadingHTTPServer:
+    ThreadingHTTPServer.allow_reuse_address = True
+    return ThreadingHTTPServer((host, port), make_handler(engine, cors_origin=cors_origin))
+
+
+def load_engine(cfg: HG4ServerConfig) -> InferenceEngine:
+    mtp_val = "1" if cfg.mtp else "0"
+    os.environ["HG4_MTP"] = mtp_val
+    os.environ["CLOVER_QWEN4_MTP"] = mtp_val
+    if cfg.gpus and cfg.gpus != "auto":
+        os.environ["CLOVER_CUDA_GPUS"] = cfg.gpus
+
+    model_path = Path(cfg.model)
+    if not model_path.is_dir():
+        from huggingface_hub import snapshot_download
+
+        model_path = Path(snapshot_download(repo_id=cfg.model))
+
+    if (model_path / "tiktoken.model").is_file() and (model_path / "meta.bin").is_file():
+        return Qwen4EngineAdapter(
+            model_dir=model_path,
+            model_id=cfg.model,
+            slots=cfg.slots,
+            prefix_cache=cfg.prefix_cache,
+        )
+    return UniversalEngineAdapter(
+        model_dir=model_path,
+        model_id=cfg.model,
+        slots=cfg.slots,
+        prefix_cache=cfg.prefix_cache,
+    )
+
+
+def serve(cfg: HG4ServerConfig) -> None:
+    engine = load_engine(cfg)
+    httpd = create_http_server(cfg.host, cfg.port, engine, cors_origin=cfg.cors_origin)
+    print(
+        f"[hg4] Serving `{cfg.model}` on http://{cfg.host}:{cfg.port}/v1 "
+        f"(slots={cfg.slots}, prefix_cache={cfg.prefix_cache}, gpu_resident={engine.gpu_resident})",
+        flush=True,
+    )
+    httpd.serve_forever()

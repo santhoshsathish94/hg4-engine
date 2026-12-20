@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hg4-engine"
+version = "0.1.0"
+description = "Native C11 + CUDA Hadamard-Grouped (HG4-16R) inference engine with continuous batching and OpenAI-compatible SSE server"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "huggingface_hub>=0.23",
+    "safetensors>=0.4",
+    "tokenizers>=0.19",
+    "tiktoken>=0.7",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+hg4 = "hg4.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+packages = ["hg4"]
