@@ -1,0 +1,208 @@
+{
+  "benchmark": "1m_cpython_peps_postgres_hg4",
+  "model": "Santhoshsathish94/Qwen4-35B-A3B-HG4-16R-OP",
+  "gpu": "1x RTX 3090 24GB (CUDA_VISIBLE_DEVICES=0)",
+  "corpus": {
+    "total_rows": 34745,
+    "total_tokens": 7317125,
+    "total_supersedes_links": 192,
+    "ingest_seconds": 0.0
+  },
+  "systems": {
+    "S1_raw_16k_tail": {
+      "system": "S1",
+      "accuracy_pct": 80.0,
+      "stale_rate_pct": 0.0,
+      "avg_recall_ms": 0.0,
+      "avg_ttft_ms": 11279.18,
+      "peak_vram_mb": 22811,
+      "queries": [
+        {
+          "query_id": "Q1",
+          "question": "How are annotations evaluated by default in Python 3.14, and which PEPs govern it?",
+          "recall_ms": 0.0,
+          "ttft_ms": 11222.51,
+          "total_ms": 13689.31,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "## Short answer\n\n**Nothing in the context you provided speaks to this** \u2014 it's a list of CPython commits (mostly 3.16-era), and none of them is a PEP or a change to annotation evaluation semantics. So I can't answer this \"strictly based on the provided context.\"\n\nWhat I can tell you from general knowledge (flagging that it's outside your supplied material, so verify against the actual PEP text):\n\n## PEP 649 / PEP 749 (Python 3.14)\n\nPython 3.14 changed annotations from eager evaluation to **deferred (lazy) evaluation**, governed by **PEP 649** (\"Deferred Evaluation Of Annotations\") with **PEP 74"
+        },
+        {
+          "query_id": "Q2",
+          "question": "Is `from __future__ import annotations` behaviour the default in Python 3.10?",
+          "recall_ms": 0.0,
+          "ttft_ms": 11227.87,
+          "total_ms": 13806.79,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "No. `from __future__ import annotations` is **not** the default in Python 3.10 \u2014 it's an opt-in future statement that must be written explicitly at the top of each module.\n\nIn Python 3.10, annotations are still evaluated eagerly at function/class definition time, so the usual pitfalls apply (e.g. forward references to not-yet-defined names raise `NameError` unless quoted as strings). The `annotations` future feature was introduced in Python 3.7 (PEP 563) and remained opt-in for many releases; it only became the default much later, in Python 3.14 (PEP 649, deferred evaluation of annotations).\n\nNote that the context you provided is a set of recent"
+        },
+        {
+          "query_id": "Q3",
+          "question": "Can I `import distutils` on Python 3.12?",
+          "recall_ms": 0.0,
+          "ttft_ms": 11263.96,
+          "total_ms": 13661.8,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "No. `distutils` was removed from the standard library in Python 3.12 (per PEP 632), so `import distutils` raises `ModuleNotFoundError`.\n\nIf you need it, install the standalone `setuptools` distribution, which still vendors a `distutils` fork and installs a `_distutils_hack` shim that makes `import distutils` resolve to `setuptools._distutils`. That's a third-party workaround, not something the 3.12 standard library provides.\n\nFor new code, the replacement is `packaging` plus a build backend (`setuptools`, `hatchling`, `flit`, etc.) declared in `pyproject.toml`."
+        },
+        {
+          "query_id": "Q4",
+          "question": "What is the status of free-threading (no-GIL) in Python 3.13 vs 3.14?",
+          "recall_ms": 0.0,
+          "ttft_ms": 11295.02,
+          "total_ms": 13323.44,
+          "peak_vram_mb": 22811,
+          "accuracy": 0,
+          "stale": 0,
+          "answer": "The context you've provided doesn't actually address this \u2014 it's a list of recent CPython commits (mostly 3.16.0a3-era work: subprocess fixes, asyncio changes, free-threading allocator/QSBR tweaks, docs cleanups, etc.), and none of them describe the free-threading status in 3.13 versus 3.14.\n\nSo I can't answer that strictly from the given material. If you want, I can answer from general knowledge instead, or you can supply context covering PEP 703 / the 3.13 and 3.14 release notes."
+        },
+        {
+          "query_id": "Q5",
+          "question": "Which PEP made the no-GIL build the default in Python 3.14?",
+          "recall_ms": 0.0,
+          "ttft_ms": 11386.52,
+          "total_ms": 13873.12,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "PEP 779 (\"Criteria for supporting a free-threading build\") is the PEP that governed this. It was accepted, and as a result the free-threaded (no-GIL) build became a supported, officially supported build in Python 3.14 \u2014 but it is **not** the default. The standard CPython 3.14 installers and default builds still use the GIL-enabled build; the free-threaded build is opt-in (you have to install/enable the `python3.14t` / `Py_GIL_DISABLED` build explicitly).\n\nSo: PEP 779 is the relevant PEP, but it made the no-GIL build *supported*, not *default*."
+        }
+      ]
+    },
+    "S4_naive_pg_fts": {
+      "system": "S4",
+      "accuracy_pct": 80.0,
+      "stale_rate_pct": 0.0,
+      "avg_recall_ms": 196.597,
+      "avg_ttft_ms": 959.28,
+      "peak_vram_mb": 22811,
+      "queries": [
+        {
+          "query_id": "Q1",
+          "question": "How are annotations evaluated by default in Python 3.14, and which PEPs govern it?",
+          "recall_ms": 174.308,
+          "ttft_ms": 964.4,
+          "total_ms": 2649.31,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "In Python 3.14, annotations are **deferred (lazy) evaluated by default** \u2014 they are no longer evaluated eagerly at function/class definition time.\n\n**Governing PEPs:**\n\n- **PEP 649** \u2014 *Deferred Evaluation Of Annotations Using Descriptors* (Final, Python 3.14). This is the core specification: annotations are stored as descriptors and evaluated only when actually needed, rather than at definition time.\n- **PEP 749** \u2014 *Implementing PEP 649* (Final, Python 3.14). This supplements PEP 649 with implementation tweaks and additions, including the new `annotationlib` module and changes to how `from __future__ import annotations"
+        },
+        {
+          "query_id": "Q2",
+          "question": "Is `from __future__ import annotations` behaviour the default in Python 3.10?",
+          "recall_ms": 170.241,
+          "ttft_ms": 955.05,
+          "total_ms": 2642.96,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "**No.** In Python 3.10, `from __future__ import annotations` is still an opt-in future import \u2014 it is *not* the default behaviour.\n\nKey points from the context:\n\n- **PEP 563** (which introduced `from __future__ import annotations`, targeting Python 3.7) is marked **Superseded**, and its resolution explicitly states: *\"The features proposed in this PEP never became the default behaviour, and have been replaced with deferred evaluation of annotations, as proposed by PEP 649 and PEP 749.\"*\n- **PEP 649** (Deferred Evaluation Of Annotations Using Descriptors) is **Final** for **Python 3.14** \u2014 so"
+        },
+        {
+          "query_id": "Q3",
+          "question": "Can I `import distutils` on Python 3.12?",
+          "recall_ms": 164.121,
+          "ttft_ms": 967.41,
+          "total_ms": 2771.38,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "**No \u2014 `import distutils` will fail on Python 3.12.**\n\n`distutils` was removed in Python 3.12, as specified by **PEP 632** (\"Deprecate distutils module\"), which was accepted and implemented for 3.12. It had been deprecated since Python 3.10, so on 3.10 and 3.11 you'd get a `DeprecationWarning`, but on 3.12 the module is simply gone and importing it raises `ModuleNotFoundError`.\n\nWhat to use instead:\n\n- **`setuptools`** \u2014 the de facto replacement; it vendors a maintained copy of distutils (`setuptools._distutils`) and is installed via pip."
+        },
+        {
+          "query_id": "Q4",
+          "question": "What is the status of free-threading (no-GIL) in Python 3.13 vs 3.14?",
+          "recall_ms": 249.242,
+          "ttft_ms": 976.79,
+          "total_ms": 2669.0,
+          "peak_vram_mb": 22811,
+          "accuracy": 0,
+          "stale": 0,
+          "answer": "Based on the provided context, here is the status of free-threading (no-GIL) in Python 3.13 versus 3.14:\n\n**Python 3.13: Experimental Phase**\n*   **Status:** Free-threaded mode is an **experimental feature** and is **not enabled by default**.\n*   **Implementation:** It requires a specific executable (e.g., `python3.13t`) and is available via specific installers or by building from source with the `--disable-gil` option.\n*   **Goal:** It allows threads to run in parallel on available CPU cores by disabling the Global Interpreter Lock (GIL).\n\n**Python 3.14: Supported Status Criteria**\n*   **Status:**"
+        },
+        {
+          "query_id": "Q5",
+          "question": "Which PEP made the no-GIL build the default in Python 3.14?",
+          "recall_ms": 225.072,
+          "ttft_ms": 932.75,
+          "total_ms": 2700.44,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "None did \u2014 no PEP made a no-GIL (free-threaded) build the default in Python 3.14.\n\nThe relevant PEPs in the context say otherwise:\n\n- **PEP 703** (the accepted free-threading proposal) explicitly calls for a *gradual* rollout, which the Steering Council clarified as a three-stage process spanning multiple releases. PEP 780's discussion notes that when it was first written, free-threaded Python was still in **Phase I: experimental phase**.\n- **PEP 779** (\"Criteria for supported status for free-threaded Python\", Final for 3.14) is about the *criteria* for free-threaded builds to be considered **supported** \u2014 not about"
+        }
+      ]
+    },
+    "S3_pg_recursive_chain_prefix_cache": {
+      "system": "S3",
+      "accuracy_pct": 80.0,
+      "stale_rate_pct": 0.0,
+      "avg_recall_ms": 188.486,
+      "avg_ttft_ms": 985.81,
+      "peak_vram_mb": 22811,
+      "queries": [
+        {
+          "query_id": "Q1",
+          "question": "How are annotations evaluated by default in Python 3.14, and which PEPs govern it?",
+          "recall_ms": 182.812,
+          "ttft_ms": 955.18,
+          "total_ms": 2661.79,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "In Python 3.14, annotations are **evaluated lazily (deferred)** by default, rather than eagerly at definition time. This behavior is governed by two PEPs:\n\n- **PEP 649** \u2014 *Deferred Evaluation Of Annotations Using Descriptors* (Final, Python 3.14): defines the core semantics, using descriptors so that annotation expressions are only evaluated when actually needed (e.g., via `__annotations__` access or `annotationlib`), rather than when the function/class/module is defined.\n- **PEP 749** \u2014 *Implementing PEP 649* (Final, Python 3.14): supplements PEP 649 with implementation details and tweaks, including how `"
+        },
+        {
+          "query_id": "Q2",
+          "question": "Is `from __future__ import annotations` behaviour the default in Python 3.10?",
+          "recall_ms": 166.81,
+          "ttft_ms": 985.26,
+          "total_ms": 2753.16,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "**No.** In Python 3.10, `from __future__ import annotations` was still an opt-in, per-module future import \u2014 it was never made the default.\n\nKey points from the context:\n\n- **PEP 563** (which introduced `from __future__ import annotations`, targeting Python 3.7) is marked **[SUPERSEDED]**, and its resolution explicitly states: *\"The features proposed in this PEP never became the default behaviour, and have been replaced with deferred evaluation of annotations, as proposed by PEP 649 and PEP 749.\"* So even though PEP 563 was accepted for 3.7, the postponed-evaluation semantics it described were never turned on by default."
+        },
+        {
+          "query_id": "Q3",
+          "question": "Can I `import distutils` on Python 3.12?",
+          "recall_ms": 159.592,
+          "ttft_ms": 976.89,
+          "total_ms": 2784.88,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "**No \u2014 `import distutils` will fail on Python 3.12.**\n\nThe `distutils` package was removed in Python 3.12 (per PEP 632 \u2014 \"Deprecate `distutils` and migrate to `setuptools`\"). It had been deprecated since Python 3.10, and its removal landed in 3.12, so any attempt to import it raises `ModuleNotFoundError: No module named 'distutils'`.\n\nWhat to use instead:\n\n- **Setuptools** provides a drop-in replacement: `from setuptools import setup, ...`. Setuptools also injects a `distutils` compatibility shim (`_distutils_hack`) when it's installed, so third-party code that still does `import"
+        },
+        {
+          "query_id": "Q4",
+          "question": "What is the status of free-threading (no-GIL) in Python 3.13 vs 3.14?",
+          "recall_ms": 216.066,
+          "ttft_ms": 1008.2,
+          "total_ms": 2802.34,
+          "peak_vram_mb": 22811,
+          "accuracy": 0,
+          "stale": 0,
+          "answer": "## Short answer\n\nIn **both** 3.13 and 3.14, free-threading (no-GIL) is **not the default** \u2014 it is opt-in and requires a separate interpreter build. What changed in 3.14 is the *governance*: PEP 779 defined the criteria for free-threaded Python to be considered **supported** (moving it out of the experimental phase), rather than declaring it a supported feature outright.\n\n## Python 3.13 \u2014 experimental, explicitly not default\n\nPer *What's New in Python 3.13*:\n\n- Free-threaded mode runs \"with the global interpreter lock (GIL) disabled\" and **\"is an experimental feature and therefore is not enabled by default.\""
+        },
+        {
+          "query_id": "Q5",
+          "question": "Which PEP made the no-GIL build the default in Python 3.14?",
+          "recall_ms": 217.149,
+          "ttft_ms": 1003.54,
+          "total_ms": 2814.38,
+          "peak_vram_mb": 22811,
+          "accuracy": 1,
+          "stale": 0,
+          "answer": "None. No PEP in the provided context made a no-GIL (free-threaded) build the default in Python 3.14 \u2014 and, to my knowledge, no PEP has done so at all.\n\nWhat the context actually shows:\n\n- **PEP 779 (\"Criteria for supported status for free-threaded Python\", Final for Python 3.14)** does not make free-threading the default. It defines the *criteria* a free-threaded build must meet to be considered **supported** (i.e., moving out of the experimental phase). The Steering Council accepted it with a non-exhaustive list of requirements still to be addressed during phase II.\n- **PEP 703** (the accepted free-threading proposal,"
+        }
+      ]
+    }
+  }
+}
