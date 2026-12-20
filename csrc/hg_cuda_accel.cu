@@ -4280,6 +4280,7 @@ typedef struct hg_engine_gpu_ctx_s {
     float          *d_logits;
     int8_t         *d_xq, *d_zq;
     float          *d_xsc, *d_zsc;
+    float          *d_split_buf;
     int             has_conscience_lora;
     int             conscience_rank;
     float           conscience_scale;
@@ -6456,6 +6457,162 @@ static int upload_hg_dev_mat(hg_engine_gpu_ctx_t *C, const hg_mat_desc_t *src, d
     return 1;
 }
 
+
+__global__ void k_dev_hg_16r_splitk(
+    const uint8_t * __restrict__ tiles,
+    const uint16_t * __restrict__ scales_fp16,
+    int R_orig, int K_pad, int bits,
+    const int8_t * __restrict__ X_q,
+    const float * __restrict__ X_sc,
+    float * __restrict__ d_split_buf,
+    int T, int split_k
+) {
+    int rg = blockIdx.x;
+    int sk = blockIdx.y;
+    int n_rg = R_orig >> 4;
+    if (rg >= n_rg || sk >= split_k) return;
+
+    int warp_id = threadIdx.x >> 5;
+    int lane    = threadIdx.x & 31;
+    int r       = lane & 15;
+    int sub     = lane >> 4;
+    int nb      = K_pad >> 7;
+    int b_chunk = (nb + split_k - 1) / split_k;
+    int b_start = sk * b_chunk;
+    int b_end   = b_start + b_chunk;
+    if (b_end > nb) b_end = nb;
+    size_t bstride = (bits == 8) ? 2048u : ((bits == 2) ? 512u : 1024u);
+
+    const uint8_t  *wt  = tiles + (size_t)rg * (size_t)nb * bstride;
+    const uint16_t *wsc = scales_fp16 + (size_t)rg * (size_t)nb * 16;
+    int my_lut_u8 = (int)(uint8_t)c_lut16_acc[r];
+    const int lut4_pk = 0x7F26DA81;
+
+    float vs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = b_start + warp_id; b < b_end; b += 4) {
+        const uint32_t *wb32 = reinterpret_cast<const uint32_t *>(wt + (size_t)b * bstride);
+        float ws = d_fp16_f32(__ldg(&wsc[b * 16 + r]));
+        int acc[4] = {0, 0, 0, 0};
+
+        if (bits == 4) {
+            if (T == 1) {
+                const int2 *xp2 = reinterpret_cast<const int2 *>(X_q + b * 128);
+                int acc0 = 0;
+                #pragma unroll
+                for (int it = 0; it < 8; it++) {
+                    uint32_t pk = __ldg(&wb32[it * 32 + lane]);
+                    int s = (it << 1) + sub;
+                    int2 xv = __ldg(&xp2[s]);
+                    acc0 = d_dp4a(d_lut16_lo(pk, my_lut_u8), xv.x, acc0);
+                    acc0 = d_dp4a(d_lut16_hi(pk, my_lut_u8), xv.y, acc0);
+                }
+                acc[0] = acc0;
+            } else {
+                #pragma unroll
+                for (int it = 0; it < 8; it++) {
+                    uint32_t pk = __ldg(&wb32[it * 32 + lane]);
+                    int wlo = d_lut16_lo(pk, my_lut_u8);
+                    int whi = d_lut16_hi(pk, my_lut_u8);
+                    int s = (it << 1) + sub;
+                    for (int ti = 0; ti < T; ti++) {
+                        const int *xp = reinterpret_cast<const int *>(X_q + (size_t)ti * K_pad + b * 128);
+                        int2 xv = __ldg(reinterpret_cast<const int2 *>(&xp[2 * s]));
+                        acc[ti] = d_dp4a(wlo, xv.x, acc[ti]);
+                        acc[ti] = d_dp4a(whi, xv.y, acc[ti]);
+                    }
+                }
+            }
+        } else if (bits == 8) {
+            #pragma unroll
+            for (int it = 0; it < 16; it++) {
+                int w8 = (int)(__ldg(&wb32[it * 32 + lane]) ^ 0x80808080u);
+                int s = (it << 1) + sub;
+                for (int ti = 0; ti < T; ti++) {
+                    const int *xp = reinterpret_cast<const int *>(X_q + (size_t)ti * K_pad + b * 128);
+                    acc[ti] = d_dp4a(w8, __ldg(&xp[s]), acc[ti]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int it = 0; it < 4; it++) {
+                uint32_t pk = __ldg(&wb32[it * 32 + lane]);
+                int w0 = d_lut4_crumb(pk, 0, lut4_pk);
+                int w1 = d_lut4_crumb(pk, 2, lut4_pk);
+                int w2 = d_lut4_crumb(pk, 4, lut4_pk);
+                int w3 = d_lut4_crumb(pk, 6, lut4_pk);
+                int s = (it << 1) + sub;
+                for (int ti = 0; ti < T; ti++) {
+                    const int *xp = reinterpret_cast<const int *>(X_q + (size_t)ti * K_pad + b * 128);
+                    int4 xv = __ldg(reinterpret_cast<const int4 *>(&xp[4 * s]));
+                    acc[ti] = d_dp4a(w0, xv.x, acc[ti]);
+                    acc[ti] = d_dp4a(w1, xv.y, acc[ti]);
+                    acc[ti] = d_dp4a(w2, xv.z, acc[ti]);
+                    acc[ti] = d_dp4a(w3, xv.w, acc[ti]);
+                }
+            }
+        }
+
+        for (int ti = 0; ti < T; ti++) {
+            int sum32 = acc[ti] + d_shfl_xor_16(acc[ti]);
+            if (sub == 0) vs[ti] += (float)sum32 * (ws * X_sc[(size_t)ti * nb + b]);
+        }
+    }
+
+    __shared__ float smem[4][4][16];
+    if (sub == 0) {
+        for (int ti = 0; ti < T; ti++) smem[warp_id][ti][r] = vs[ti];
+    }
+    __syncthreads();
+
+    if (warp_id == 0 && sub == 0) {
+        int out_r = rg * 16 + r;
+        for (int ti = 0; ti < T; ti++) {
+            float tot = (smem[0][ti][r] + smem[1][ti][r]) + (smem[2][ti][r] + smem[3][ti][r]);
+            d_split_buf[((size_t)ti * (size_t)split_k + (size_t)sk) * (size_t)R_orig + (size_t)out_r] = tot;
+        }
+    }
+}
+
+__global__ void k_dev_hg_splitk_reduce(
+    const float * __restrict__ d_split_buf,
+    float * __restrict__ Y,
+    int R, int out_R, int split_k, int act_mode
+) {
+    int t = blockIdx.y;
+    int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= out_R) return;
+
+    const float *base = d_split_buf + (size_t)t * (size_t)split_k * (size_t)R;
+    if (act_mode == 1 || act_mode == 2) {
+        int rg = idx >> 3;
+        int r  = idx & 7;
+        int row_g = rg * 16 + r;
+        int row_u = row_g + 8;
+        float g = 0.0f, u = 0.0f;
+        for (int sk = 0; sk < split_k; sk++) {
+            g += base[(size_t)sk * (size_t)R + (size_t)row_g];
+            u += base[(size_t)sk * (size_t)R + (size_t)row_u];
+        }
+        float out_v = (act_mode == 1)
+            ? ((g / (1.0f + expf(-g))) * u)
+            : (((4.0f * tanhf(g * 0.25f)) / (1.0f + expf(-g))) * (25.0f * tanhf(u * 0.04f)));
+        Y[(size_t)t * (size_t)out_R + (size_t)idx] = out_v;
+    } else {
+        float v = 0.0f;
+        for (int sk = 0; sk < split_k; sk++) {
+            v += base[(size_t)sk * (size_t)R + (size_t)idx];
+        }
+        if (act_mode == 3) {
+            float r_v = d_bf16_round(v);
+            r_v = r_v > 0.0f ? r_v : 0.0f;
+            v = d_bf16_round(r_v * r_v);
+        } else if (act_mode == 4) {
+            v = d_bf16_round(v);
+        }
+        Y[(size_t)t * (size_t)out_R + (size_t)idx] = v;
+    }
+}
+
 static void hg_dev_matmul(
     hg_engine_gpu_ctx_t *C, const dev_hg_mat_t *M, const float *d_x, float *d_y, int T, int act_mode, cudaStream_t st
 ) {
@@ -6463,6 +6620,29 @@ static void hg_dev_matmul(
     k_hg_int32_rot_quant<<<dim3((unsigned int)nb, (unsigned int)T), 128, 0, st>>>(
         d_x, M->d_pre_diag, T, (int)M->K, C->d_xq, C->d_xsc
     );
+    int n_rg = (int)(M->R >> 4);
+    if (C->d_split_buf && T <= 4 && M->R <= 2048u && n_rg < 160 && nb >= 8) {
+        int split_k = 1;
+        if (n_rg == 128) {
+            if (nb >= 32) split_k = 4;
+        } else {
+            while (split_k < 16 && (n_rg * split_k) < 256 && (nb >= split_k * 8)) {
+                split_k <<= 1;
+            }
+            if (nb < split_k * 4) split_k = 1;
+        }
+        if (split_k > 1) {
+            k_dev_hg_16r_splitk<<<dim3((unsigned int)n_rg, (unsigned int)split_k), 128, 0, st>>>(
+                M->d_tiles, M->d_scales, (int)M->R, (int)M->K, (int)M->bits,
+                C->d_xq, C->d_xsc, C->d_split_buf, T, split_k
+            );
+            int out_R = (act_mode == 1 || act_mode == 2) ? ((int)M->R >> 1) : (int)M->R;
+            k_dev_hg_splitk_reduce<<<dim3((unsigned int)((out_R + 255) >> 8), (unsigned int)T), 256, 0, st>>>(
+                C->d_split_buf, d_y, (int)M->R, out_R, split_k, act_mode
+            );
+            return;
+        }
+    }
     if (act_mode == 0) {
         launch_dev_hg_16r(
             M->d_tiles, M->d_scales, NULL, (int)M->R, (int)M->R, (int)M->K, (int)M->bits, 0,
@@ -6674,6 +6854,7 @@ static void free_hg_engine_ctx_locked(hg_engine_gpu_ctx_t *C) {
     if (C->d_zq) cudaFree(C->d_zq);
     if (C->d_xsc) cudaFree(C->d_xsc);
     if (C->d_zsc) cudaFree(C->d_zsc);
+    if (C->d_split_buf) cudaFree(C->d_split_buf);
     free(C);
 }
 
@@ -7586,7 +7767,8 @@ static hg_engine_gpu_ctx_t *hg_engine_gpu_init_dev(
         cudaMalloc(&C->d_xq,        tcap * C->max_k) != cudaSuccess ||
         cudaMalloc(&C->d_xsc,       tcap * ((C->max_k + 127u) >> 7) * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&C->d_zq,        pcap * max_moe_ffn) != cudaSuccess ||
-        cudaMalloc(&C->d_zsc,       pcap * z_nb * sizeof(float)) != cudaSuccess) {
+        cudaMalloc(&C->d_zsc,       pcap * z_nb * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&C->d_split_buf, 4u * 16u * 2048u * sizeof(float)) != cudaSuccess) {
         cudaGetLastError();
         free_hg_engine_ctx_locked(C);
         pthread_mutex_unlock(&g_dev_mu[dev]);

@@ -47,6 +47,8 @@ class HG4ServerConfig:
     gpus: str = "auto"
     cors_origin: str | None = None
     mtp: bool = True
+    memory_db: str | None = None
+    memory_dsn: str | None = None
 
 
 def _inject_tools_into_messages(
@@ -405,8 +407,88 @@ class UniversalEngineAdapter:
             }
 
 
+class MemoryEngineWrapper:
+    """Modular wrapper wiring ``PersistentMemoryStore`` into ``complete_iter``."""
+
+    def __init__(
+        self,
+        engine: InferenceEngine,
+        memory: Any,
+        session_id: str = "default",
+        top_k: int = 6,
+        max_chars: int = 2400,
+    ) -> None:
+        self.engine = engine
+        self.memory = memory
+        self.session_id = session_id
+        self.top_k = top_k
+        self.max_chars = max_chars
+
+    @property
+    def model_id(self) -> str:
+        return self.engine.model_id
+
+    @property
+    def gpu_resident(self) -> bool:
+        return self.engine.gpu_resident
+
+    @property
+    def slots(self) -> int:
+        return self.engine.slots
+
+    @property
+    def prefix_cache(self) -> bool:
+        return self.engine.prefix_cache
+
+    def complete_iter(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 128,
+        temperature: float = 0.0,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+    ) -> Iterator[dict[str, Any]]:
+        augmented = [dict(m) for m in messages]
+        last_user_idx = -1
+        last_user_text = ""
+        for idx in range(len(augmented) - 1, -1, -1):
+            if augmented[idx].get("role") == "user":
+                last_user_idx = idx
+                last_user_text = str(augmented[idx].get("content") or "")
+                break
+
+        if last_user_text:
+            recall_block = self.memory.recall(
+                last_user_text,
+                session_id=self.session_id,
+                top_k=self.top_k,
+                max_chars=self.max_chars,
+            )
+            if recall_block:
+                # Insert before last user turn to keep messages[0] static for prefix KV cache.
+                augmented.insert(last_user_idx, {"role": "system", "content": recall_block})
+
+        assistant_text = ""
+        for ev in self.engine.complete_iter(
+            augmented,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            tools=tools,
+            tool_choice=tool_choice,
+        ):
+            if ev.get("event") == "done":
+                assistant_text = str(ev.get("text") or "")
+            yield ev
+
+        if last_user_text:
+            self.memory.ingest(self.session_id, "user", last_user_text)
+        if assistant_text:
+            self.memory.ingest(self.session_id, "assistant", assistant_text)
+
+
 def make_handler(engine: InferenceEngine, cors_origin: str | None = None) -> type[BaseHTTPRequestHandler]:
     class HG4RequestHandler(BaseHTTPRequestHandler):
+        disable_nagle_algorithm = True
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -618,18 +700,26 @@ def load_engine(cfg: HG4ServerConfig) -> InferenceEngine:
         model_path = Path(snapshot_download(repo_id=cfg.model))
 
     if (model_path / "tiktoken.model").is_file() and (model_path / "meta.bin").is_file():
-        return Qwen4EngineAdapter(
+        engine: InferenceEngine = Qwen4EngineAdapter(
             model_dir=model_path,
             model_id=cfg.model,
             slots=cfg.slots,
             prefix_cache=cfg.prefix_cache,
         )
-    return UniversalEngineAdapter(
-        model_dir=model_path,
-        model_id=cfg.model,
-        slots=cfg.slots,
-        prefix_cache=cfg.prefix_cache,
-    )
+    else:
+        engine = UniversalEngineAdapter(
+            model_dir=model_path,
+            model_id=cfg.model,
+            slots=cfg.slots,
+            prefix_cache=cfg.prefix_cache,
+        )
+
+    if cfg.memory_db or cfg.memory_dsn:
+        from .memory import PersistentMemoryStore
+
+        memory = PersistentMemoryStore(db_path=cfg.memory_db, dsn=cfg.memory_dsn)
+        engine = MemoryEngineWrapper(engine, memory)
+    return engine
 
 
 def serve(cfg: HG4ServerConfig) -> None:
@@ -640,4 +730,8 @@ def serve(cfg: HG4ServerConfig) -> None:
         f"(slots={cfg.slots}, prefix_cache={cfg.prefix_cache}, gpu_resident={engine.gpu_resident})",
         flush=True,
     )
-    httpd.serve_forever()
+    try:
+        httpd.serve_forever()
+    finally:
+        if hasattr(engine, "memory"):
+            engine.memory.close()

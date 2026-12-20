@@ -55,6 +55,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         gpus=args.gpus,
         cors_origin=args.cors,
         mtp=args.mtp,
+        memory_db=args.memory_db,
+        memory_dsn=args.memory_dsn,
     )
     serve(cfg)
     return 0
@@ -137,6 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.add_argument("--cors", default=None, help="Optional Access-Control-Allow-Origin header value (default: disabled)")
     p_serve.add_argument("--gpus", default="auto", help="GPU selection ('auto', '0,1', or 'none')")
+    p_serve.add_argument("--memory-db", default=None, help="Optional SQLite FTS5 path for persistent >1M-token memory recall")
+    p_serve.add_argument("--memory-dsn", default=None, help="Optional PostgreSQL DSN for multi-worker persistent memory recall")
 
     p_conv = sub.add_parser("convert", help="Convert a Hugging Face safetensors model to deterministic .hg4 format")
     p_conv.add_argument("hf_model", help="Local safetensors directory or Hugging Face repo ID")
