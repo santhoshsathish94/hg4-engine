@@ -658,6 +658,7 @@ static bool cuda_supports_op(void *ctx, const hg4_op_desc_t *op) {
 static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
     hg4_cuda_ctx_t *c = (hg4_cuda_ctx_t *)ctx;
     if (!c || !op) return -1;
+    cudaSetDevice(c->dev);
     cudaStream_t s = get_stream(c, stream);
 
     switch (op->op) {
@@ -796,6 +797,14 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
                 k_v2_kv_scatter<<<grid, 256, 0, s>>>(
                     (float *)op->dst, (const float *)op->src[0], (const int32_t *)op->src[1],
                     kv_dim, M, kv_cells);
+                break;
+            }
+            if (op->ip[2] == HG4_CPY_P2P) {
+                int64_t ne = op->ne[0] * (op->ne[1] > 0 ? op->ne[1] : 1);
+                size_t nbytes = (size_t)ne * sizeof(float);
+                if (nbytes > 0 && op->dst != op->src[0]) {
+                    if (cuda_copy_async(ctx, op->dst, op->src[0], nbytes, HG4_CPY_P2P, stream) != 0) return -1;
+                }
                 break;
             }
             size_t nbytes = 0;

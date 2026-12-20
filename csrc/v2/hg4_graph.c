@@ -697,7 +697,11 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
                 rc = -1;
                 break;
             }
-            if (g.ops[i].op == HG4_OP_COPY && g.ops[i].ip[0] != g.ops[i].ip[1]) {
+            if (g.ops[i].op == HG4_OP_COPY && g.ops[i].ip[2] == HG4_CPY_P2P) {
+                int src_d = g.ops[i].ip[0];
+                if (src_d >= 0 && src_d < pool->n_be && pool->backends[src_d].i && pool->backends[src_d].i->synchronize) {
+                    pool->backends[src_d].i->synchronize(pool->backends[src_d].ctx, 0);
+                }
                 if (pool->backends[d].i->event_sync) {
                     pool->backends[d].i->event_sync(pool->backends[d].ctx, 0, 0);
                 }
