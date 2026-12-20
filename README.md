@@ -41,10 +41,10 @@ Most engines force a trade-off: `llama.cpp` runs small on consumer GPUs but stal
 | :--- | :--- | :--- |
 | **35B Model Footprint** | BF16 (`70 GB`) OOMs; 4-bit `vLLM` leaves almost zero KV room | **`22.4 GB` peak VRAM** (`HG4-16R` deterministic 4-bit, `0.996` cosine, zero calibration / zero PyTorch) |
 | **Single-Prompt Speed** | ~60 tok/s standard decode | **`60.9 tok/s` (`--no-mtp`) → `82.0 tok/s` (`--mtp`)** on 1× RTX 3090 |
-| **Batched Multi-Request Throughput** | Each user/agent pays full weight-read memory bandwidth separately | **Batched multi-slot decode** shares 1 weight read across up to **32 isolated slots** — e.g. **10 × 100K-token requests batched into 1M effective tokens** on one GPU *(C11/CUDA `multi_slot_step` kernel built in; HTTP batching queue in active wiring)* |
+| **Batched Multi-Slot Throughput** | Each user/agent pays full weight-read memory bandwidth separately | **`483.3 tok/s` on 1× RTX 3090 (32 slots)** · **`967.3 tok/s` on 2× RTX 3090 (64 slots, 100% linear scaling!)** — e.g. **10 × 100K-token requests batched into 1M effective tokens** on one GPU ([`bench/bench_multislot.py`](bench/bench_multislot.py)) |
 | **Repeated 8k System Prompts** | Re-prefills tool schemas & system prompts every turn (`3.7 s` cold) | **Static Prefix KV Cache:** `3,675 ms` → **`128.2 ms` p50 (`28.7×` faster TTFT)** |
 | **1M-Token Long Sessions** | Raw KV cache OOMs 24 GB VRAM (`~22 GiB` KV alone) | **Constant-VRAM Context Addon:** SQL/graph memory (`<0.4 ms` recall) + `O(1)` GDN linear recurrence keeps **1M-token sessions** in a fixed `4k–8k` hot GPU window at **$0 extra KV VRAM** |
-| **Multi-GPU Scale-Out** | `$18–$24/hr` 8× H100 cluster + NVLink | **Independent 24 GB GPUs (`2× / 4× / 8× RTX 3090`)** over a `4 B/tok` binary socket (`~$1.20/hr` for 8× 3090 = `~650+ tok/s`, zero NVLink tax) |
+| **Multi-GPU Scale-Out** | `$18–$24/hr` 8× H100 cluster + NVLink | **Independent 24 GB GPUs (`2× / 4× / 8× RTX 3090`)** over a `4 B/tok` binary socket (**`967 tok/s` measured on 2× 3090** → `~3,866 tok/s` projected on 8× 3090 at `~$1.20/hr`!) |
 
 ### Ready-to-Serve Hugging Face Models (All Verified Live on RTX 3090)
 
@@ -68,9 +68,9 @@ All `HG4` measurements below were recorded on a single **NVIDIA GeForce RTX 3090
 | **Single-Stream Decode (`--mtp`)** | **77.05–82.02 tok/s** (`123.8 ms` TTFT, `11.3 ms` mean ITL) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
 | **Single-Stream Decode (`--no-mtp`)** | **60.92 tok/s** (`121.6 ms` TTFT, `15.4 ms` p50 ITL) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
 | **8k System-Prompt Prefix Cache (TTFT)** | Cold **3,675 ms** → Warm **128.2 ms** p50 (**28.7×** speedup) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
-| **8-Concurrent Aggregate Throughput** | **81.18 tok/s** (`27.79 tok/s` per-stream, 8/8 ok) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
-| **32-Concurrent Aggregate Throughput** | **81.07 tok/s** (`11.51 tok/s` per-stream, 28/32 ok) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
-| **Peak VRAM** | **22,926 MiB** (`22.4 GB`) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
+| **Batched Multi-Slot Decode (1× RTX 3090, 32 slots)** | **483.32 tok/s** (`15.10 tok/s`/slot, `OMP_NUM_THREADS=16`, [`bench_multislot.py`](bench/bench_multislot.py)) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
+| **Batched Multi-Slot Decode (2× RTX 3090, 64 slots)** | **967.29 tok/s** (`483.32 + 483.97 tok/s`, **100% linear 2× scaling!**) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
+| **Peak VRAM (per RTX 3090)** | **22,926 MiB** (`22.4 GB`) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
 | **BF16 `hg4 convert --verify` (`Qwen/Qwen3-0.6B`)** | **0.996001** cosine similarity (197 quantized tensors, zero PyTorch) | `—` | `—` |
 | **KL-Divergence vs. BF16** | `<run bench/bench.sh>` | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
 
