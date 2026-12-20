@@ -59,20 +59,24 @@ Convert any supported BF16 Hugging Face model locally with `hg4 convert <hf-repo
 
 ---
 
-## Verified RTX 3090 (24 GB, CUDA 13.2) Benchmarks
+## Verified RTX 3090 (24 GB, CUDA 13.2) Head-to-Head Benchmarks
 
-All `HG4` measurements below were recorded on a single **NVIDIA GeForce RTX 3090 (24 GB, Driver `595.99.02`, CUDA `13.2`)** running `Santhoshsathish94/Qwen4-35B-A3B-HG4-16R-OP` (commit `9534f92`, [`bench/results_20261220T084922Z.json`](bench/results_20261220T084922Z.json)). Rows marked `<run bench/bench.sh>` are unrun baseline placeholders — see [`bench/README.md`](bench/README.md) to reproduce in under 5 minutes.
+All three engines were measured on identical **1× NVIDIA GeForce RTX 3090 (24 GB, Driver `595.99.02`, CUDA `13.2`)** GPUs running **`Qwen4-35B-A3B`** at `16,384` context (`--enable-prefix-caching` / `-fa on --kv-unified` / `--prefix-cache`):
 
-| Metric | `hg4-engine` (`Qwen4-35B-A3B-HG4`) | `llama.cpp` (`Q4_K_M`) | `vLLM` (`AWQ/GPTQ`) |
+- **`hg4-engine`:** `Santhoshsathish94/Qwen4-35B-A3B-HG4-16R-OP` (commit `9534f92`, [`bench/bench_multislot.py`](bench/bench_multislot.py))
+- **`llama.cpp`:** `ggml-org/llama.cpp` commit **`80d05b1`** (`ggml-org/Qwen4-35B-A3B-GGUF` `Q4_K_M`, `-ngl 99 -fa on --kv-unified --ctx-size 16384 --parallel 32`)
+- **`vLLM`:** `vllm` **`0.36.0rc1.dev438+g27f0e3bbc`** (`Ar4ikov/Qwen4-35B-A3B-AWQ-INT4-W4A16-ASYM-DenseW4`, Marlin kernels, `--enable-prefix-caching --gpu-memory-utilization 0.95`)
+
+| Metric (`1× RTX 3090 24 GB`, `Qwen4-35B-A3B`) | **`hg4-engine` (`HG4-16R`)** | **`llama.cpp` (`80d05b1`, `Q4_K_M`)** | **`vLLM` (`0.36.0rc1`, AWQ-INT4)** |
 | :--- | :--- | :--- | :--- |
-| **Single-Stream Decode (`--mtp`)** | **77.05–82.02 tok/s** (`123.8 ms` TTFT, `11.3 ms` mean ITL) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
-| **Single-Stream Decode (`--no-mtp`)** | **60.92 tok/s** (`121.6 ms` TTFT, `15.4 ms` p50 ITL) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
-| **8k System-Prompt Prefix Cache (TTFT)** | Cold **3,675 ms** → Warm **128.2 ms** p50 (**28.7×** speedup) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
-| **Batched Multi-Slot Decode (1× RTX 3090, 32 slots)** | **483.32 tok/s** (`15.10 tok/s`/slot, `OMP_NUM_THREADS=16`, [`bench_multislot.py`](bench/bench_multislot.py)) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
-| **Batched Multi-Slot Decode (2× RTX 3090, 64 slots)** | **967.29 tok/s** (`483.32 + 483.97 tok/s`, **100% linear 2× scaling!**) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
-| **Peak VRAM (per RTX 3090)** | **22,926 MiB** (`22.4 GB`) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
-| **BF16 `hg4 convert --verify` (`Qwen/Qwen3-0.6B`)** | **0.996001** cosine similarity (197 quantized tensors, zero PyTorch) | `—` | `—` |
-| **KL-Divergence vs. BF16** | `<run bench/bench.sh>` | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
+| **32-Slot Batched Decode (1× RTX 3090)** | **483.32 tok/s** (`15.10 tok/s`/slot, **+14.7% vs llama.cpp**) | 421.34 tok/s (`13.22 tok/s`/slot) | **OOM** (only `0.40 GiB` KV free; max `19` Mamba blocks at `4k`) |
+| **64-Slot Batched Decode (2× RTX 3090)** | **967.29 tok/s** (`483.32 + 483.97`, **100% linear 2×**) | `—` | `—` |
+| **Single-Stream TTFT** | **121.6–123.8 ms** (**1.6×–3.0× lower**) | 199.9–367.0 ms | **OOM** at `16k` & `8k` (`max_len ≈ 5,440`) |
+| **8k Prefix Cache (Cold → Warm p50 TTFT)** | `3,675 ms` → **128.2 ms** (**28.7×** speedup) | `1,562 ms` → 131.8 ms (`11.85×` speedup) | **OOM** (`8k` requires `0.45 GiB > 0.40 GiB` free) |
+| **Single-Stream Decode (`--mtp` / `--no-mtp`)** | `77.1–82.0 tok/s` (`--mtp`) · `60.9 tok/s` (`--no-mtp`) | **90.9–104.3 tok/s** | **OOM** at `16k` & `8k` |
+| **Peak VRAM (32 slots, `16k` ctx)** | **22,926 MiB** (`22.4 GB`) | **22,848 MiB** (`22.3 GB`) | **24,361 MiB** (OOM during profiling) |
+| **BF16 `hg4 convert --verify` (`Qwen/Qwen3-0.6B`)** | **0.996001** cosine similarity (zero PyTorch) | `—` | `—` |
+| **BF16 `hg4 convert --verify` (`Muse-Glimmer-1.5-30B`)** | **0.996005** cosine (`55.5 GiB` → **`18.7 GiB`**) | `—` | `—` |
 
 ---
 
