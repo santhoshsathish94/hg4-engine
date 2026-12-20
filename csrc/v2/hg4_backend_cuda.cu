@@ -669,13 +669,14 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
             int64_t V = op->ne[2];
             if (!op->dst || !op->src[0] || !op->src[1] || D <= 0) return -1;
             if (op->dtype == HG4_DTYPE_HG4R && op->ip[2] == 128) {
+                size_t hdr_sz = (op->ip[4] == 20) ? 20u : 28u;
                 const uint8_t *blob = (const uint8_t *)op->src[1];
                 int K_pad = (int)((D + 127) & ~127LL);
                 int R_pad = (int)((V + 15) & ~15LL);
                 size_t nb = (size_t)(K_pad >> 7);
-                const float    *pd     = (const float *)(blob + 28u);
-                const uint16_t *scales = (const uint16_t *)(blob + 28u + (size_t)K_pad * 4u);
-                const uint8_t  *tiles  = (const uint8_t *)(blob + 28u + (size_t)K_pad * 4u + (size_t)R_pad * nb * 2u);
+                const float    *pd     = (const float *)(blob + hdr_sz);
+                const uint16_t *scales = (const uint16_t *)(blob + hdr_sz + (size_t)K_pad * 4u);
+                const uint8_t  *tiles  = (const uint8_t *)(blob + hdr_sz + (size_t)K_pad * 4u + (size_t)R_pad * nb * 2u);
                 dim3 grid((unsigned int)nb, (unsigned int)M, 1);
                 k_v2_hg4_16r_embed<<<grid, 128, 0, s>>>(
                     tiles, scales, pd, (const int32_t *)op->src[0], (int)M, K_pad, (int)V, (float *)op->dst);
@@ -714,14 +715,15 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
             int64_t K = op->ne[2];
             if (!op->dst || !op->src[0] || !op->src[1] || N <= 0 || K <= 0 || (K % 16) != 0) return -1;
             if (op->ip[0] == 128) {
+                size_t hdr_sz = (op->ip[4] == 20) ? 20u : 28u;
                 int K_pad = (int)((K + 127) & ~127LL);
                 int R_pad = (int)((N + 15) & ~15LL);
                 size_t nb = (size_t)(K_pad >> 7);
                 if (ensure_rot_scratch(c, (size_t)M * (size_t)K_pad, (size_t)M * nb * sizeof(float)) != 0) return -1;
                 const uint8_t  *blob   = (const uint8_t *)op->src[1];
-                const float    *pd     = (const float *)(blob + 28u);
-                const uint16_t *scales = (const uint16_t *)(blob + 28u + (size_t)K_pad * 4u);
-                const uint8_t  *tiles  = (const uint8_t *)(blob + 28u + (size_t)K_pad * 4u + (size_t)R_pad * nb * 2u);
+                const float    *pd     = (const float *)(blob + hdr_sz);
+                const uint16_t *scales = (const uint16_t *)(blob + hdr_sz + (size_t)K_pad * 4u);
+                const uint8_t  *tiles  = (const uint8_t *)(blob + hdr_sz + (size_t)K_pad * 4u + (size_t)R_pad * nb * 2u);
                 dim3 qg((unsigned int)nb, (unsigned int)M, 1);
                 k_v2_rot_quant_f32<<<qg, 128, 0, s>>>(
                     (const float *)op->src[0], pd, (int)M, (int)K, K_pad, c->d_xq, c->d_xsc);

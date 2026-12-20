@@ -1,5 +1,6 @@
 #include "hg4_pool.h"
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,7 +31,12 @@ int hg4_pool_init(hg4_memory_pool_t *p, const hg4_model_t *m, uint32_t kv_cap,
     p->backends = be;
     p->n_be     = n_be;
 
-    uint32_t head_dim = (m->n_head > 0 && m->n_embd >= m->n_head) ? (m->n_embd / m->n_head) : 128u;
+    char kl_key[160];
+    snprintf(kl_key, sizeof(kl_key), "%s.attention.key_length", m->arch);
+    const hg4_kv_t *kl_kv = hg4_model_kv(m, kl_key);
+    uint32_t head_dim = (kl_kv && (kl_kv->type == HG4_KV_U32 || kl_kv->type == HG4_KV_U64) && kl_kv->v.u64 > 0)
+                            ? (uint32_t)kl_kv->v.u64
+                            : ((m->n_head > 0 && m->n_embd >= m->n_head) ? (m->n_embd / m->n_head) : 128u);
     p->kv_dim = (m->n_head_kv > 0) ? (m->n_head_kv * head_dim)
                                    : (m->n_embd > 0 ? m->n_embd : 64u);
 

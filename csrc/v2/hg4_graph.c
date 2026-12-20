@@ -31,6 +31,7 @@ struct hg4_gctx {
     int32_t            cur_layer;
     uint32_t           n_tok_bucket;
     int32_t            group_size;
+    int64_t            head_dim;
     uintptr_t          next_ptr;
 };
 
@@ -87,6 +88,16 @@ typedef struct {
 } hg4_dev_arena_t;
 
 static hg4_dev_arena_t g_arenas[HG4_MAX_DEV];
+
+static int32_t hg4_blob_hdr_size(const hg4_tensor_t *w, int64_t R, int64_t K) {
+    if (!w || w->dtype != HG4_DTYPE_HG4R) return 28;
+    int64_t kp = (K + 127) & ~127LL;
+    int64_t rp = (R + 15) & ~15LL;
+    size_t nb = (size_t)(kp >> 7);
+    size_t body = (size_t)kp * 4u + (size_t)rp * nb * 2u + (size_t)(rp >> 4) * nb * 1024u;
+    if (w->nbytes == (uint64_t)(body + 20u)) return 20;
+    return 28;
+}
 
 static int is_gpu_backend(const hg4_backend_t *be) {
     if (!be || !be->name || !be->i || !be->i->alloc_buf || !be->i->copy_async) return 0;
@@ -231,6 +242,11 @@ void *hg4_g_norm(hg4_gctx *g, void *x_ptr, const hg4_tensor_t *w, float eps) {
     op->src[0] = x->ptr;
     op->src[1] = resolve_weight(g, w, g->cur_dev);
     memcpy(op->ne, out->ne, sizeof(op->ne));
+    if (w && w->ne[0] > 0 && w->ne[0] < x->ne[0] && (x->ne[0] % w->ne[0]) == 0) {
+        int64_t sub = x->ne[0] / w->ne[0];
+        op->ne[0] = w->ne[0];
+        op->ne[1] = (x->ne[1] > 0 ? x->ne[1] : 1) * sub;
+    }
     op->dtype  = out->dtype;
     op->fp[0]  = eps;
     return out;
@@ -265,6 +281,7 @@ void *hg4_g_linear(hg4_gctx *g, void *x_ptr, const hg4_tensor_t *w, const hg4_te
     op->ne[2]  = x->ne[0];
     op->dtype  = dt;
     op->ip[0]  = g->group_size > 0 ? g->group_size : 16;
+    op->ip[4]  = hg4_blob_hdr_size(w, out_dim, x->ne[0]);
     return out;
 }
 
@@ -279,7 +296,7 @@ void *hg4_g_rope(hg4_gctx *g, void *x_ptr, int il) {
     op->dst    = out->ptr;
     op->src[0] = x->ptr;
     op->src[1] = batch_pos_ptr(g, g->cur_dev);
-    int64_t hd = (g->m && g->m->n_head > 0) ? (int64_t)(g->m->n_embd / g->m->n_head) : x->ne[0];
+    int64_t hd = (g->head_dim > 0) ? g->head_dim : ((g->m && g->m->n_head > 0) ? (int64_t)(g->m->n_embd / g->m->n_head) : x->ne[0]);
     if (hd <= 0) hd = x->ne[0];
     op->ne[0]  = hd;
     op->ne[1]  = (x->ne[0] >= hd) ? (x->ne[0] / hd) : 1;
@@ -300,7 +317,7 @@ void *hg4_g_attn(hg4_gctx *g, void *q_ptr, void *k_ptr, void *v_ptr, int il) {
     hg4_gval_t *v = ensure_dev(g, (hg4_gval_t *)v_ptr, g->cur_dev);
     if (!q || !k || !v) return NULL;
 
-    int64_t ahd = (g->m && g->m->n_head > 0) ? (int64_t)(g->m->n_embd / g->m->n_head) : q->ne[0];
+    int64_t ahd = (g->head_dim > 0) ? g->head_dim : ((g->m && g->m->n_head > 0) ? (int64_t)(g->m->n_embd / g->m->n_head) : q->ne[0]);
     if (ahd <= 0) ahd = q->ne[0];
     int64_t n_head    = (g->m && g->m->n_head > 0) ? (int64_t)g->m->n_head : 1;
     int64_t n_head_kv = (g->m && g->m->n_head_kv > 0) ? (int64_t)g->m->n_head_kv : n_head;
@@ -587,6 +604,16 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
     const hg4_kv_t *gskv = hg4_model_kv(m, "hg4.group_size");
     if (gskv && gskv->type == HG4_KV_U64 && gskv->v.u64 > 0) g.group_size = (int32_t)gskv->v.u64;
     else if (gskv && gskv->type == HG4_KV_U32 && gskv->v.u64 > 0) g.group_size = (int32_t)gskv->v.u64;
+    char kl_key[160];
+    snprintf(kl_key, sizeof(kl_key), "%s.attention.key_length", m->arch);
+    const hg4_kv_t *klkv = hg4_model_kv(m, kl_key);
+    if (klkv && (klkv->type == HG4_KV_U32 || klkv->type == HG4_KV_U64) && klkv->v.u64 > 0) {
+        g.head_dim = (int64_t)klkv->v.u64;
+    } else if (m->n_head > 0 && m->n_embd >= m->n_head) {
+        g.head_dim = (int64_t)(m->n_embd / m->n_head);
+    } else {
+        g.head_dim = 128;
+    }
     g.cap_ops      = 64 + (int)m->n_layer * 36;
     g.cap_vals     = g.cap_ops * 2;
     g.next_ptr     = 0x10000u;
@@ -649,6 +676,7 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
     eop->ip[0]  = (int32_t)b->n;
     eop->ip[1]  = (int32_t)g.n_tok_bucket;
     eop->ip[2]  = g.group_size;
+    eop->ip[4]  = hg4_blob_hdr_size(tok_embd, eop->ne[2], embd_dim);
 
     void *x = x_val;
     for (uint32_t il = 0; il < m->n_layer; ++il) {
