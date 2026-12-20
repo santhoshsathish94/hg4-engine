@@ -1,0 +1,54 @@
+{
+  "load_s": 29.89,
+  "batch_sweep": [
+    {
+      "batch": 1,
+      "steps": 12,
+      "elapsed_s": 0.326,
+      "aggregate_tok_s": 36.79,
+      "per_slot_tok_s": 36.79
+    },
+    {
+      "batch": 4,
+      "steps": 12,
+      "elapsed_s": 0.844,
+      "aggregate_tok_s": 56.88,
+      "per_slot_tok_s": 14.22
+    },
+    {
+      "batch": 8,
+      "steps": 12,
+      "elapsed_s": 1.726,
+      "aggregate_tok_s": 55.63,
+      "per_slot_tok_s": 6.95
+    },
+    {
+      "batch": 16,
+      "steps": 12,
+      "elapsed_s": 6.579,
+      "aggregate_tok_s": 29.18,
+      "per_slot_tok_s": 1.82
+    },
+    {
+      "batch": 32,
+      "steps": 12,
+      "elapsed_s": 39.894,
+      "aggregate_tok_s": 9.63,
+      "per_slot_tok_s": 0.3
+    }
+  ],
+  "est_corpus_tokens": 1037812,
+  "recall_ms": 2.06,
+  "prefill_ms": 2086.1,
+  "answer": "We need answer based on persistent context: Production Release Gate v v2 current says max batch size for 8x RT RTX 3090 cluster raised to 32 slots after Split-K verification. Question asks current max batch size. Answer one short sentence. Need concise. \"The current maximum batch size for the 8x RTX 309 RTX 3090 cluster is 32 slots.\" Ensure exact wording maybe \"32 slots\".</think>The current maximum batch size for",
+  "vram": [
+    "0, 18812 MiB, 24576 MiB",
+    "1, 18186 MiB, 24576 MiB",
+    "2, 18486 MiB, 24576 MiB",
+    "3, 18174 MiB, 24576 MiB",
+    "4, 18188 MiB, 24576 MiB",
+    "5, 18178 MiB, 24576 MiB",
+    "6, 18178 MiB, 24576 MiB",
+    "7, 18504 MiB, 24576 MiB"
+  ]
+}

@@ -26,6 +26,8 @@ While standard serving requires multi-node H100/H200 clusters (`$25–$50/hr`) f
 | **Single-Stream / Batched Throughput (`B=1` / `B=4` / `B=8`)** | **`16.6 tok/s`** end-to-end decode · **`36.8 tok/s`** (`B=1`) · **`56.9 tok/s`** (`B=4`) · **`55.6 tok/s`** (`B=8`) |
 | **`>1M`-Token Persistent Context (`1,037,812` tokens + belief-collapse)** | **`2.06 ms` recall**, exact current-decision answer at **`$0` extra KV VRAM** |
 
+> **Raw Verified Hardware Log & Reproducer:** [`bench/verified/8x3090_deepseek_v41_763b.json`](bench/verified/8x3090_deepseek_v41_763b.json) · [`bench/bench_ds41_8gpu.py`](bench/bench_ds41_8gpu.py) · [`bench/results_1m_cpython_pg.json`](bench/results_1m_cpython_pg.json)
+
 ---
 
 ## Quickstart
