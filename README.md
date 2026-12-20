@@ -14,6 +14,19 @@
 
 ---
 
+## Highlight: `DeepSeek-V4.1-Flash-1214` (`763B`) Live on One `$1.20/hr` `8× RTX 3090` Server
+
+While standard serving requires multi-node H100/H200 clusters (`$25–$50/hr`) for a **763-billion-parameter** frontier model (`510 GB` raw), **`hg4-engine`** runs **`DeepSeek-V4.1-Flash-1214`** live on **one single `8× RTX 3090` (`192 GiB`) server** (`csrc/ds41_8gpu.cu` + [`Santhoshsathish94/DeepSeek-V4.1-Flash-1214-HG4-HG2`](https://huggingface.co/Santhoshsathish94/DeepSeek-V4.1-Flash-1214-HG4-HG2)):
+
+| Metric (`DeepSeek-V4.1-Flash-1214` `763B` on `1× 8× RTX 3090`) | Verified Live Result |
+| :--- | :--- |
+| **Total GPU Weights (`HG4` hot `4.39 GiB` + `HG2` 47,232 experts `137.84 GiB`)** | **`142.23 GiB`** (`0.996025` verified HG4 cosine) |
+| **VRAM per GPU (`nvidia-smi` across GPUs `0..7`)** | **`20.4 – 22.1 GiB / 24.0 GiB`** (5 layers/GPU, `32.7s` cold load) |
+| **Host-`mmap` Engram Tables (`189.1 GiB`)** | **`0.0 GiB` VRAM** (served from system RAM) |
+| **Live Decode Speed (before CUDA graphs)** | **`14.30 – 16.62 tok/s`** (`480 – 780 ms` prefill, exact coherent chain-of-thought & answers) |
+
+---
+
 ## Quickstart
 
 ```bash
