@@ -7,6 +7,7 @@ extern "C" {
 }
 #endif
 
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -55,11 +56,100 @@ typedef struct {
     uint64_t               graph_rr;
     int8_t                *d_xq;
     float                 *d_xsc;
+    float                 *d_split_buf;
+    __half                *d_w_f16;
+    __half                *d_x_f16;
+    cublasHandle_t         cublas;
     size_t                 xq_cap;
     size_t                 xsc_cap;
+    size_t                 split_cap;
+    size_t                 wf16_cap;
+    size_t                 xf16_cap;
 } hg4_cuda_ctx_t;
 
-static int ensure_rot_scratch(hg4_cuda_ctx_t *c, size_t xq_bytes, size_t xsc_bytes) {
+static int ensure_f16_scratch(hg4_cuda_ctx_t *c, size_t w_elems, size_t x_elems) {
+    size_t wb = w_elems * sizeof(__half);
+    size_t xb = x_elems * sizeof(__half);
+    if (wb > c->wf16_cap) {
+        if (c->d_w_f16) cudaFree(c->d_w_f16);
+        c->d_w_f16 = NULL; c->wf16_cap = 0;
+        if (cudaMalloc(&c->d_w_f16, wb) != cudaSuccess) return -1;
+        c->wf16_cap = wb;
+    }
+    if (xb > c->xf16_cap) {
+        if (c->d_x_f16) cudaFree(c->d_x_f16);
+        c->d_x_f16 = NULL; c->xf16_cap = 0;
+        size_t alloc_x = xb < (4u << 20) ? (4u << 20) : xb;
+        if (cudaMalloc(&c->d_x_f16, alloc_x) != cudaSuccess) return -1;
+        c->xf16_cap = alloc_x;
+    }
+    if (!c->cublas) {
+        if (cublasCreate(&c->cublas) != CUBLAS_STATUS_SUCCESS) return -1;
+    }
+    return 0;
+}
+
+__device__ __forceinline__ float d_fp16_u16_f32(uint16_t bits);
+__device__ __forceinline__ int d_lut16_lo(uint32_t pk);
+__device__ __forceinline__ int d_lut16_hi(uint32_t pk);
+
+__global__ void k_v2_unpack_hg4_to_f16(
+    const uint8_t * __restrict__ tiles,
+    const uint16_t * __restrict__ scales_fp16,
+    __half * __restrict__ W_f16,
+    int R_pad, int K_pad
+) {
+    int rg = blockIdx.x;
+    int b  = blockIdx.y;
+    int nb = K_pad >> 7;
+    if (rg >= (R_pad >> 4) || b >= nb) return;
+    int lane = threadIdx.x;
+    int r    = lane & 15;
+    int sub  = lane >> 4;
+    float ws = d_fp16_u16_f32(__ldg(&scales_fp16[((size_t)rg * nb + b) * 16 + r]));
+    const uint32_t *wb32 = reinterpret_cast<const uint32_t *>(tiles + ((size_t)rg * nb + b) * 1024u);
+    __half *dst = W_f16 + (size_t)(rg * 16 + r) * (size_t)K_pad + (size_t)b * 128u;
+    #pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        uint32_t pk = __ldg(&wb32[it * 32 + lane]);
+        int wlo = d_lut16_lo(pk);
+        int whi = d_lut16_hi(pk);
+        const int8_t *plo = reinterpret_cast<const int8_t *>(&wlo);
+        const int8_t *phi = reinterpret_cast<const int8_t *>(&whi);
+        int off = ((it << 1) + sub) * 8;
+        dst[off + 0] = __float2half((float)plo[0] * ws);
+        dst[off + 1] = __float2half((float)plo[1] * ws);
+        dst[off + 2] = __float2half((float)plo[2] * ws);
+        dst[off + 3] = __float2half((float)plo[3] * ws);
+        dst[off + 4] = __float2half((float)phi[0] * ws);
+        dst[off + 5] = __float2half((float)phi[1] * ws);
+        dst[off + 6] = __float2half((float)phi[2] * ws);
+        dst[off + 7] = __float2half((float)phi[3] * ws);
+    }
+}
+
+__global__ void k_v2_xq_to_f16(
+    const int8_t * __restrict__ X_q,
+    const float * __restrict__ X_sc,
+    __half * __restrict__ X_f16,
+    int T, int K_pad
+) {
+    int col = blockIdx.x * 256 + threadIdx.x;
+    int t   = blockIdx.y;
+    if (col >= K_pad || t >= T) return;
+    int nb = K_pad >> 7;
+    int b  = col >> 7;
+    float sc = __ldg(&X_sc[(size_t)t * nb + b]);
+    X_f16[(size_t)t * K_pad + col] = __float2half((float)X_q[(size_t)t * K_pad + col] * sc);
+}
+
+__global__ void k_v2_add_bias_f32(float * __restrict__ Y, const float * __restrict__ bias, int R, int T) {
+    int r = blockIdx.x * 256 + threadIdx.x;
+    int t = blockIdx.y;
+    if (r < R && t < T) Y[(size_t)t * R + r] += bias[r];
+}
+
+static int ensure_rot_scratch(hg4_cuda_ctx_t *c, size_t xq_bytes, size_t xsc_bytes, size_t split_bytes) {
     if (xq_bytes > c->xq_cap) {
         if (c->d_xq) cudaFree(c->d_xq);
         c->d_xq = NULL;
@@ -76,7 +166,117 @@ static int ensure_rot_scratch(hg4_cuda_ctx_t *c, size_t xq_bytes, size_t xsc_byt
         if (cudaMalloc(&c->d_xsc, alloc_sz) != cudaSuccess) return -1;
         c->xsc_cap = alloc_sz;
     }
+    if (split_bytes > c->split_cap) {
+        if (c->d_split_buf) cudaFree(c->d_split_buf);
+        c->d_split_buf = NULL;
+        c->split_cap = 0;
+        size_t alloc_sz = split_bytes < (8u << 20) ? (8u << 20) : split_bytes;
+        if (cudaMalloc(&c->d_split_buf, alloc_sz) != cudaSuccess) return -1;
+        c->split_cap = alloc_sz;
+    }
     return 0;
+}
+
+__device__ __forceinline__ float d_fp16_u16_f32(uint16_t bits);
+__device__ __forceinline__ int d_lut16_lo(uint32_t pk);
+__device__ __forceinline__ int d_lut16_hi(uint32_t pk);
+
+__global__ void k_v2_hg4_16r_splitk(
+    const uint8_t * __restrict__ tiles,
+    const uint16_t * __restrict__ scales_fp16,
+    int R_pad, int K_pad,
+    const int8_t * __restrict__ X_q,
+    const float * __restrict__ X_sc,
+    float * __restrict__ d_split_buf,
+    int T, int split_k
+) {
+    int rg = blockIdx.x;
+    int sk = blockIdx.y;
+    int n_rg = R_pad >> 4;
+    if (rg >= n_rg || sk >= split_k) return;
+
+    int warp_id = threadIdx.x >> 5;
+    int lane    = threadIdx.x & 31;
+    int r       = lane & 15;
+    int sub     = lane >> 4;
+    int nb      = K_pad >> 7;
+    int b_chunk = (nb + split_k - 1) / split_k;
+    int b_start = sk * b_chunk;
+    int b_end   = b_start + b_chunk;
+    if (b_end > nb) b_end = nb;
+
+    const uint8_t  *wt  = tiles + (size_t)rg * (size_t)nb * 1024u;
+    const uint16_t *wsc = scales_fp16 + (size_t)rg * (size_t)nb * 16;
+
+    float vs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = b_start + warp_id; b < b_end; b += 4) {
+        const uint32_t *wb32 = reinterpret_cast<const uint32_t *>(wt + (size_t)b * 1024u);
+        float ws = d_fp16_u16_f32(__ldg(&wsc[b * 16 + r]));
+        int acc[4] = {0, 0, 0, 0};
+
+        if (T == 1) {
+            const int2 *xp2 = reinterpret_cast<const int2 *>(X_q + b * 128);
+            int acc0 = 0;
+            #pragma unroll
+            for (int it = 0; it < 8; it++) {
+                uint32_t pk = __ldg(&wb32[it * 32 + lane]);
+                int s = (it << 1) + sub;
+                int2 xv = __ldg(&xp2[s]);
+                acc0 = __dp4a(d_lut16_lo(pk), xv.x, acc0);
+                acc0 = __dp4a(d_lut16_hi(pk), xv.y, acc0);
+            }
+            acc[0] = acc0;
+        } else {
+            #pragma unroll
+            for (int it = 0; it < 8; it++) {
+                uint32_t pk = __ldg(&wb32[it * 32 + lane]);
+                int wlo = d_lut16_lo(pk);
+                int whi = d_lut16_hi(pk);
+                int s = (it << 1) + sub;
+                for (int ti = 0; ti < T; ti++) {
+                    const int *xp = reinterpret_cast<const int *>(X_q + (size_t)ti * K_pad + b * 128);
+                    int2 xv = __ldg(reinterpret_cast<const int2 *>(&xp[2 * s]));
+                    acc[ti] = __dp4a(wlo, xv.x, acc[ti]);
+                    acc[ti] = __dp4a(whi, xv.y, acc[ti]);
+                }
+            }
+        }
+        for (int ti = 0; ti < T; ti++) {
+            int sum32 = acc[ti] + __shfl_xor_sync(0xffffffffu, acc[ti], 16);
+            if (sub == 0) vs[ti] += (float)sum32 * (ws * X_sc[(size_t)ti * nb + b]);
+        }
+    }
+
+    __shared__ float smem[4][4][16];
+    if (sub == 0) {
+        for (int ti = 0; ti < T; ti++) smem[warp_id][ti][r] = vs[ti];
+    }
+    __syncthreads();
+
+    if (warp_id == 0 && sub == 0) {
+        int out_r = rg * 16 + r;
+        for (int ti = 0; ti < T; ti++) {
+            float tot = (smem[0][ti][r] + smem[1][ti][r]) + (smem[2][ti][r] + smem[3][ti][r]);
+            d_split_buf[((size_t)ti * (size_t)split_k + (size_t)sk) * (size_t)R_pad + (size_t)out_r] = tot;
+        }
+    }
+}
+
+__global__ void k_v2_hg4_splitk_reduce(
+    const float * __restrict__ d_split_buf,
+    const float * __restrict__ d_bias,
+    float * __restrict__ d_y,
+    int R_orig, int R_pad, int split_k
+) {
+    int t = blockIdx.y;
+    int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= R_orig) return;
+    const float *base = d_split_buf + (size_t)t * (size_t)split_k * (size_t)R_pad;
+    float v = d_bias ? d_bias[idx] : 0.0f;
+    for (int sk = 0; sk < split_k; sk++) {
+        v += base[(size_t)sk * (size_t)R_pad + (size_t)idx];
+    }
+    d_y[(size_t)t * (size_t)R_orig + (size_t)idx] = v;
 }
 
 __device__ __forceinline__ float d_fp16_u16_f32(uint16_t bits) {
@@ -718,19 +918,50 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
                 size_t hdr_sz = (op->ip[4] == 20) ? 20u : 28u;
                 int K_pad = (int)((K + 127) & ~127LL);
                 int R_pad = (int)((N + 15) & ~15LL);
-                size_t nb = (size_t)(K_pad >> 7);
-                if (ensure_rot_scratch(c, (size_t)M * (size_t)K_pad, (size_t)M * nb * sizeof(float)) != 0) return -1;
+                int nb = K_pad >> 7;
+                int n_rg = R_pad >> 4;
+                int split_k = 1;
+                if (M <= 4 && n_rg < 160 && nb >= 8) {
+                    while (split_k < 8 && (n_rg * split_k) < 256 && (nb >= split_k * 8)) split_k <<= 1;
+                    if (nb < split_k * 4) split_k = 1;
+                }
+                size_t split_bytes = (split_k > 1) ? ((size_t)M * (size_t)split_k * (size_t)R_pad * sizeof(float)) : 0u;
+                if (ensure_rot_scratch(c, (size_t)M * (size_t)K_pad, (size_t)M * (size_t)nb * sizeof(float), split_bytes) != 0) return -1;
                 const uint8_t  *blob   = (const uint8_t *)op->src[1];
                 const float    *pd     = (const float *)(blob + hdr_sz);
                 const uint16_t *scales = (const uint16_t *)(blob + hdr_sz + (size_t)K_pad * 4u);
-                const uint8_t  *tiles  = (const uint8_t *)(blob + hdr_sz + (size_t)K_pad * 4u + (size_t)R_pad * nb * 2u);
+                const uint8_t  *tiles  = (const uint8_t *)(blob + hdr_sz + (size_t)K_pad * 4u + (size_t)R_pad * (size_t)nb * 2u);
                 dim3 qg((unsigned int)nb, (unsigned int)M, 1);
                 k_v2_rot_quant_f32<<<qg, 128, 0, s>>>(
                     (const float *)op->src[0], pd, (int)M, (int)K, K_pad, c->d_xq, c->d_xsc);
-                dim3 mg((unsigned int)(R_pad >> 4), (unsigned int)((M + 3) / 4), 1);
-                k_v2_hg4_16r_f32<<<mg, 256, 0, s>>>(
-                    tiles, scales, (const float *)op->src[2], (int)N, R_pad, K_pad,
-                    c->d_xq, c->d_xsc, (float *)op->dst, (int)M);
+                if (M >= 8 && ensure_f16_scratch(c, (size_t)R_pad * (size_t)K_pad, (size_t)M * (size_t)K_pad) == 0) {
+                    k_v2_unpack_hg4_to_f16<<<dim3((unsigned int)n_rg, (unsigned int)nb, 1), 32, 0, s>>>(
+                        tiles, scales, c->d_w_f16, R_pad, K_pad);
+                    k_v2_xq_to_f16<<<dim3((unsigned int)((K_pad + 255) >> 8), (unsigned int)M, 1), 256, 0, s>>>(
+                        c->d_xq, c->d_xsc, c->d_x_f16, (int)M, K_pad);
+                    cublasSetStream(c->cublas, s);
+                    float alpha = 1.0f, beta = 0.0f;
+                    cublasGemmEx(c->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                 (int)N, (int)M, K_pad,
+                                 &alpha, c->d_w_f16, CUDA_R_16F, K_pad,
+                                 c->d_x_f16, CUDA_R_16F, K_pad,
+                                 &beta, (float *)op->dst, CUDA_R_32F, (int)N,
+                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    if (op->src[2]) {
+                        k_v2_add_bias_f32<<<dim3((unsigned int)((N + 255) >> 8), (unsigned int)M, 1), 256, 0, s>>>(
+                            (float *)op->dst, (const float *)op->src[2], (int)N, (int)M);
+                    }
+                } else if (split_k > 1) {
+                    k_v2_hg4_16r_splitk<<<dim3((unsigned int)n_rg, (unsigned int)split_k, 1), 128, 0, s>>>(
+                        tiles, scales, R_pad, K_pad, c->d_xq, c->d_xsc, c->d_split_buf, (int)M, split_k);
+                    k_v2_hg4_splitk_reduce<<<dim3((unsigned int)((N + 255) >> 8), (unsigned int)M, 1), 256, 0, s>>>(
+                        c->d_split_buf, (const float *)op->src[2], (float *)op->dst, (int)N, R_pad, split_k);
+                } else {
+                    dim3 mg((unsigned int)n_rg, (unsigned int)((M + 3) / 4), 1);
+                    k_v2_hg4_16r_f32<<<mg, 256, 0, s>>>(
+                        tiles, scales, (const float *)op->src[2], (int)N, R_pad, K_pad,
+                        c->d_xq, c->d_xsc, (float *)op->dst, (int)M);
+                }
             } else {
                 dim3 block(16, 16, 1);
                 dim3 grid((unsigned int)((N + 15) / 16), (unsigned int)((M + 15) / 16), 1);
@@ -1020,8 +1251,12 @@ extern "C" void hg4_backend_cuda_free(hg4_backend_t *be) {
     if (!be || !be->ctx) return;
     hg4_cuda_ctx_t *c = (hg4_cuda_ctx_t *)be->ctx;
     cudaSetDevice(c->dev);
-    if (c->d_xq)  { cudaFree(c->d_xq);  c->d_xq = NULL; }
-    if (c->d_xsc) { cudaFree(c->d_xsc); c->d_xsc = NULL; }
+    if (c->d_xq)        { cudaFree(c->d_xq);        c->d_xq = NULL; }
+    if (c->d_xsc)       { cudaFree(c->d_xsc);       c->d_xsc = NULL; }
+    if (c->d_split_buf) { cudaFree(c->d_split_buf); c->d_split_buf = NULL; }
+    if (c->d_w_f16)     { cudaFree(c->d_w_f16);     c->d_w_f16 = NULL; }
+    if (c->d_x_f16)     { cudaFree(c->d_x_f16);     c->d_x_f16 = NULL; }
+    if (c->cublas)      { cublasDestroy(c->cublas); c->cublas = NULL; }
     cudaSetDevice(c->dev);
     for (int i = 0; i < HG4_CUDA_GRAPH_CACHE; ++i) {
         if (c->graphs[i].in_use) free_graph_entry(&c->graphs[i]);
