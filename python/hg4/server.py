@@ -284,13 +284,71 @@ class UniversalEngineAdapter:
         self.prefix_cache = prefix_cache
         self.lock = threading.Lock()
         self.tok = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
-        self.eos_id = self.tok.token_to_id("<|endoftext|>") or self.tok.token_to_id("</s>") or 2
+        if hasattr(self.tok, "compile"):
+            self.tok = self.tok.compile()
+        vocab = self.tok.get_vocab() if hasattr(self.tok, "get_vocab") else {}
+        cfg_path = self.model_dir / "config.json"
+        cfg_j = json.loads(cfg_path.read_text("utf-8")) if cfg_path.is_file() else {}
+        self.bos_id = cfg_j.get("bos_token_id") if isinstance(cfg_j.get("bos_token_id"), int) else (
+            vocab.get("<|begin_of_text|>") if "<|begin_of_text|>" in vocab else vocab.get("<s>")
+        )
+        eos_set: set[int] = set()
+        cfg_eos = cfg_j.get("eos_token_id")
+        if isinstance(cfg_eos, int):
+            eos_set.add(cfg_eos)
+        elif isinstance(cfg_eos, list):
+            for x in cfg_eos:
+                if isinstance(x, int):
+                    eos_set.add(x)
+        for tok_str in ("<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<end_of_turn>", "</s>"):
+            if tok_str in vocab:
+                eos_set.add(int(vocab[tok_str]))
+        self.eos_ids = eos_set or {2}
+        self.eos_id = next(iter(self.eos_ids))
+
+        if "<|start_header_id|>" in vocab and "<|end_header_id|>" in vocab and "<|eot_id|>" in vocab:
+            self.chat_fmt = "llama3"
+        elif "<|im_start|>" in vocab and "<|im_end|>" in vocab:
+            self.chat_fmt = "chatml"
+        elif "<start_of_turn>" in vocab and "<end_of_turn>" in vocab:
+            self.chat_fmt = "gemma"
+        else:
+            self.chat_fmt = "standard"
 
         self.lib = load_universal_engine()
         rc = self.lib.uhg_init(str(self.model_dir).encode("utf-8"), int(max_seq))
         if rc != 0:
             raise RuntimeError(f"uhg_init failed: rc={rc}")
         self.gpu_resident = bool(self.lib.uhg_is_gpu_resident())
+
+    def _format_prompt(self, msgs: list[dict[str, Any]]) -> str:
+        if self.chat_fmt == "llama3":
+            parts = []
+            for m in msgs:
+                role = str(m.get("role") or "user")
+                content = str(m.get("content") or "")
+                parts.append(f"<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>")
+            parts.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
+            return "".join(parts)
+        if self.chat_fmt == "chatml":
+            parts = []
+            for m in msgs:
+                role = str(m.get("role") or "user")
+                content = str(m.get("content") or "")
+                parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+            parts.append("<|im_start|>assistant\n")
+            return "".join(parts)
+        if self.chat_fmt == "gemma":
+            parts = []
+            for m in msgs:
+                role = str(m.get("role") or "user")
+                if role == "assistant":
+                    role = "model"
+                content = str(m.get("content") or "")
+                parts.append(f"<start_of_turn>{role}\n{content}<end_of_turn>\n")
+            parts.append("<start_of_turn>model\n")
+            return "".join(parts)
+        return "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in msgs) + "\nassistant:"
 
     def complete_iter(
         self,
@@ -301,8 +359,10 @@ class UniversalEngineAdapter:
         tool_choice: Any = None,
     ) -> Iterator[dict[str, Any]]:
         msgs = _inject_tools_into_messages(messages, tools, tool_choice)
-        prompt = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in msgs) + "\nassistant:"
-        ids = self.tok.encode(prompt).ids
+        prompt = self._format_prompt(msgs)
+        ids = list(self.tok.encode(prompt).ids)
+        if self.bos_id is not None and (not ids or ids[0] != self.bos_id):
+            ids = [int(self.bos_id)] + ids
         with self.lock:
             t0 = time.perf_counter_ns()
             self.lib.uhg_cache_reset()
@@ -317,7 +377,7 @@ class UniversalEngineAdapter:
             cur = int(best.value)
             limit = max(1, min(int(max_tokens), 4096))
             while len(gen) < limit:
-                if cur == self.eos_id:
+                if cur in self.eos_ids:
                     break
                 gen.append(cur)
                 piece = self.tok.decode([cur])
@@ -540,6 +600,7 @@ def create_http_server(
     cors_origin: str | None = None,
 ) -> ThreadingHTTPServer:
     ThreadingHTTPServer.allow_reuse_address = True
+    ThreadingHTTPServer.request_queue_size = 128
     return ThreadingHTTPServer((host, port), make_handler(engine, cors_origin=cors_origin))
 
 

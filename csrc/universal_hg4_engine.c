@@ -161,23 +161,48 @@ static int open_hg_blob_file(const char *base_dir, const char *rel_path, uhg_mat
     if (memcmp(p, "HG4R", 4) == 0) m->bits = 4;
     else if (memcmp(p, "HG2R", 4) == 0) m->bits = 2;
     else { uhg_mmap_close(&m->mf); return -3; }
-    memcpy(&m->r_orig, p + 4, 4);
-    memcpy(&m->k_orig, p + 8, 4);
-    memcpy(&m->r_pad,  p + 12, 4);
-    memcpy(&m->k_pad,  p + 16, 4);
-    if (m->r_orig == 0 || m->k_orig == 0 || m->r_orig > m->r_pad || m->k_orig > m->k_pad ||
-        (m->r_pad & 15u) != 0 || (m->k_pad & 127u) != 0 || m->r_pad > (1u << 24) || m->k_pad > (1u << 20)) {
-        uhg_mmap_close(&m->mf);
-        return -4;
+    size_t hdr_sz = 20u;
+    size_t bstride = (m->bits == 2u) ? 512u : 1024u;
+    int parsed = 0;
+    if (m->mf.size >= 28u) {
+        uint32_t ver = 0, hbits = 0, ro = 0, ko = 0, rp = 0, kp = 0;
+        memcpy(&ver,   p + 4, 4);
+        memcpy(&hbits, p + 8, 4);
+        memcpy(&ro,    p + 12, 4);
+        memcpy(&ko,    p + 16, 4);
+        memcpy(&rp,    p + 20, 4);
+        memcpy(&kp,    p + 24, 4);
+        if (ver == 1u && hbits == m->bits &&
+            ro > 0 && ko > 0 && ro <= rp && ko <= kp &&
+            (rp & 15u) == 0 && (kp & 127u) == 0 && rp <= (1u << 24) && kp <= (1u << 20)) {
+            size_t nb28 = (size_t)(kp / 128u);
+            size_t need28 = 28u + (size_t)kp * 4u + (size_t)rp * nb28 * 2u + (size_t)(rp / 16u) * nb28 * bstride;
+            if (need28 == m->mf.size) {
+                m->r_orig = ro; m->k_orig = ko; m->r_pad = rp; m->k_pad = kp;
+                hdr_sz = 28u;
+                parsed = 1;
+            }
+        }
+    }
+    if (!parsed) {
+        memcpy(&m->r_orig, p + 4, 4);
+        memcpy(&m->k_orig, p + 8, 4);
+        memcpy(&m->r_pad,  p + 12, 4);
+        memcpy(&m->k_pad,  p + 16, 4);
+        if (m->r_orig == 0 || m->k_orig == 0 || m->r_orig > m->r_pad || m->k_orig > m->k_pad ||
+            (m->r_pad & 15u) != 0 || (m->k_pad & 127u) != 0 || m->r_pad > (1u << 24) || m->k_pad > (1u << 20)) {
+            uhg_mmap_close(&m->mf);
+            return -4;
+        }
+        hdr_sz = 20u;
     }
     size_t nb = (size_t)(m->k_pad / 128u);
-    size_t bstride = (m->bits == 2u) ? 512u : 1024u;
-    size_t need_sz = 20u + (size_t)m->k_pad * 4u + (size_t)m->r_pad * nb * 2u + (size_t)(m->r_pad / 16u) * nb * bstride;
+    size_t need_sz = hdr_sz + (size_t)m->k_pad * 4u + (size_t)m->r_pad * nb * 2u + (size_t)(m->r_pad / 16u) * nb * bstride;
     if (need_sz > m->mf.size) {
         uhg_mmap_close(&m->mf);
         return -5;
     }
-    size_t off = 20;
+    size_t off = hdr_sz;
     m->pre_diag = (const float *)(p + off);
     off += (size_t)m->k_pad * 4u;
     m->scales_fp16 = (const uint16_t *)(p + off);

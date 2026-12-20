@@ -73,7 +73,7 @@ wait_for_server() {
             return 0
         fi
         sleep 1
-        ((i++))
+        i=$((i + 1))
     done
     echo "ERROR: Server at ${HG4_HEALTH_URL} did not become ready within ${retries}s." >&2
     return 1

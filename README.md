@@ -1,6 +1,6 @@
 # HG4 Engine (`hg4`)
 
-**Run 35B MoE models on one 24 GB GPU with 0.45 ms static prefix KV restore and per-slot KV state isolation — in a single C11 + CUDA binary with an OpenAI-compatible API.**
+**Run 35B MoE models on one 24 GB GPU with 28.7× faster warm-prefix TTFT and per-slot KV state isolation — in a single C11 + CUDA binary with an OpenAI-compatible API.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Platform: Linux CUDA](https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20CUDA%20sm__86%2F89-green.svg)](#roadmap)
@@ -24,9 +24,7 @@ docker run --gpus all -p 8080:8080 ghcr.io/santhoshsathish94/hg4-engine:cuda ser
 Query the OpenAI-compatible endpoint:
 
 ```bash
-curl http://localhost:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
+curl http://localhost:8080/v1/chat/completions   -H "Content-Type: application/json"   -d '{
     "model": "Qwen4-35B-A3B-HG4-16R-OP",
     "messages": [{"role": "user", "content": "Explain Hadamard quantization in two sentences."}],
     "stream": true
@@ -43,8 +41,8 @@ curl http://localhost:8080/v1/chat/completions \
 2. **Per-Slot KV State Isolation & Continuous Batching**
    Isolates per-request KV states across up to 32 slots on a single 24 GB GPU without cross-request interference. Multi-slot continuous batching is wired in the C11/CUDA engine and benchmarked via `bench/bench.sh`.
 
-3. **Static Prefix KV Cache (`0.45 ms` Restore)**
-   Caches the KV state of repeated system prompts and tool schemas (`messages[0]`) so multi-turn agent loops skip redundant prefill and restore in `0.45 ms`.
+3. **Static Prefix KV Cache (`28.7×` TTFT Speedup)**
+   Caches the KV state of repeated system prompts and tool schemas (`messages[0]`) so multi-turn agent loops skip redundant prefill (dropping 8k-token cold prefill from `3,675 ms` to `128.2 ms` p50 warm).
 
 4. **OpenAI-Compatible `/v1/chat/completions` API**
    Supports Server-Sent Events (SSE) streaming, `tools` / `tool_choice` function calling, and multi-token prediction (`--mtp`) for lower decode latency.
@@ -62,21 +60,33 @@ curl http://localhost:8080/v1/chat/completions \
 
 ---
 
-## Verified RTX 3090 (24 GB) Benchmarks
+## Verified RTX 3090 (24 GB, CUDA 13.2) Benchmarks
 
-All `HG4` measurements below were recorded on a single **NVIDIA RTX 3090 (24 GB)** running `Santhoshsathish94/Qwen4-35B-A3B-HG4-16R-OP`. Rows marked `<run bench/bench.sh to populate>` are placeholders for side-by-side baseline runs on the same machine — see [`bench/README.md`](bench/README.md) to reproduce in under 5 minutes.
+All `HG4` measurements below were recorded on a single **NVIDIA GeForce RTX 3090 (24 GB, Driver `595.99.02`, CUDA `13.2`)** running `Santhoshsathish94/Qwen4-35B-A3B-HG4-16R-OP` (commit `9534f92`, [`bench/results_20261220T084922Z.json`](bench/results_20261220T084922Z.json)). Rows marked `<run bench/bench.sh>` are unrun baseline placeholders — see [`bench/README.md`](bench/README.md) to reproduce in under 5 minutes.
 
 | Metric | `hg4-engine` (`Qwen4-35B-A3B-HG4`) | `llama.cpp` (`Q4_K_M`) | `vLLM` (`AWQ/GPTQ`) |
 | :--- | :--- | :--- | :--- |
-| **Static Prefix KV Restore (`messages[0]`)** | **0.45 ms** | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` |
-| **Delta Prefill (turn update)** | **83.7–124.3 ms** | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` |
-| **Live First Action (TTFT, warm prefix)** | **209 ms** | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` |
-| **Single-Stream Decode (`--mtp`)** | **99.9 tok/s** | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` |
-| **Single-Stream Decode (`--no-mtp`)** | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` |
-| **8-Concurrent Aggregate Throughput** | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` |
-| **32-Concurrent Aggregate Throughput** | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` |
-| **Peak VRAM (32 slots)** | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` |
-| **KL-Divergence vs. BF16** | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` | `<run bench/bench.sh to populate>` |
+| **Single-Stream Decode (`--mtp`)** | **77.05–82.02 tok/s** (`123.8 ms` TTFT, `11.3 ms` mean ITL) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
+| **Single-Stream Decode (`--no-mtp`)** | **60.92 tok/s** (`121.6 ms` TTFT, `15.4 ms` p50 ITL) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
+| **8k System-Prompt Prefix Cache (TTFT)** | Cold **3,675 ms** → Warm **128.2 ms** p50 (**28.7×** speedup) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
+| **8-Concurrent Aggregate Throughput** | **81.18 tok/s** (`27.79 tok/s` per-stream, 8/8 ok) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
+| **32-Concurrent Aggregate Throughput** | **81.07 tok/s** (`11.51 tok/s` per-stream, 28/32 ok) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
+| **Peak VRAM** | **22,926 MiB** (`22.4 GB`) | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
+| **BF16 `hg4 convert --verify` (`Qwen/Qwen3-0.6B`)** | **0.996001** cosine similarity (197 quantized tensors, zero PyTorch) | `—` | `—` |
+| **KL-Divergence vs. BF16** | `<run bench/bench.sh>` | `<run bench/bench.sh>` | `<run bench/bench.sh>` |
+
+---
+
+## Scaling to 1M-Token Agent Sessions Without KV-Cache OOM (Context Addon)
+
+Standard serving engines (`vLLM` / `SGLang`) keep raw attention KV tensors in GPU VRAM for the entire conversation. On a 24 GB consumer GPU (where weights already occupy ~20–22 GB), growing raw KV cache hits an **OOM wall at `100K–1M` tokens** and forces expensive re-prefill whenever history is evicted.
+
+`hg4-engine` solves this in two layers:
+
+1. **Built into `hg4-engine`:**
+   Static prefix KV caching (**`28.7×` TTFT speedup**) keeps your system prompt and tool schemas pinned without re-prefill, while hybrid GatedDeltaNet (GDN) layers in `Qwen4` maintain **`O(1)` fixed-size linear-recurrence state** instead of growing KV cache linearly with every token.
+2. **Optional Context Memory Addon (from Clover System):**
+   External SQL/graph memory (**`<0.4 ms` recall**) paired with deterministic context compaction keeps a **1M-token agent session** inside a fixed **`4k–8k` hot GPU window** at **$0 extra KV VRAM** — zero OOM, zero re-prefill tax.
 
 ---
 
@@ -84,7 +94,7 @@ All `HG4` measurements below were recorded on a single **NVIDIA RTX 3090 (24 GB)
 
 - **vs. QuaRot (full-model online/offline rotations):** HG4 applies a lightweight 16-element Walsh-Hadamard transform (`WHT-16`) per group (`HG4-16R`) with per-group FP16 scales, requiring zero calibration dataset and packing `.hg4` tensor shards (`weights/*.hg4` + `hg4_manifest.json`) via C11 `hg4_fast_packer`.
 - **vs. QuIP# (E8P lattice codebooks):** HG4 uses direct 4-bit integer packing with fused `WHT-16` inverse transforms in registers rather than E8 lattice codebook lookups, keeping both CUDA and CPU SIMD (`AVX-512` / `AVX2` / `NEON`) decode paths simple and fast.
-- **vs. EXL3 (ExLlamaV3):** HG4 ships as a standalone C11 + CUDA shared library and CLI with per-slot KV state isolation (up to 32 slots on 24 GB), `0.45 ms` static prefix KV restore, and host-`mmap` Per-Layer Embedding (`PLE`) offload — no PyTorch runtime required.
+- **vs. EXL3 (ExLlamaV3):** HG4 ships as a standalone C11 + CUDA shared library and CLI with per-slot KV state isolation (up to 32 slots on 24 GB), `28.7×` warm-prefix TTFT speedup, and host-`mmap` Per-Layer Embedding (`PLE`) offload — no PyTorch runtime required.
 - **CPU + GPU Parity:** The exact same `.hg4` checkpoint runs on CUDA GPUs or falls back cleanly to multi-threaded C11 SIMD on x86_64 and ARM64 CPUs.
 
 ---
