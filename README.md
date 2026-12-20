@@ -90,6 +90,19 @@ Standard serving engines (`vLLM` / `SGLang`) keep raw attention KV tensors in GP
 
 ---
 
+## Scale Out on Commodity 24 GB GPUs (`2×` / `4×` / `8×` RTX 3090)
+
+Instead of paying `$18–$24/hr` for an 8× H100 cluster with NVLink just to serve a 30B–35B model to a team or multi-agent workflow, `hg4-engine` is designed around **independent 24 GB consumer GPUs**:
+
+- **Every 24 GB GPU holds a complete 35B `HG4` replica (`22.4 GB` peak VRAM)** — zero cross-GPU tensor-parallel sync latency, zero NVLink requirement, and linear throughput scaling as you add cards.
+- **Zero-overhead `4 B/tok` binary streaming socket** connects lightweight GPU workers directly to your router/gateway without host RAM or disk bloat.
+- **Right-sized hardware economics:**
+  - `1× RTX 3090` (`~$0.15/hr`): `~82 tok/s` (`Qwen4-35B-A3B-HG4` with `--mtp`)
+  - `2× RTX 3090` (`~$0.30/hr`): `~164 tok/s` aggregate — or run two different models in parallel (e.g. `Qwen4-35B` on GPU 0 + `Llama-3.1-8B` / `Muse-Glimmer-1.5-30B` on GPU 1)
+  - `8× RTX 3090` (`~$1.20/hr`): `~650+ tok/s` aggregate across 8 fault-isolated replicas at a fraction of H100 cost.
+
+---
+
 ## How HG4 Differs from QuaRot / QuIP# / EXL3
 
 - **vs. QuaRot (full-model online/offline rotations):** HG4 applies a lightweight 16-element Walsh-Hadamard transform (`WHT-16`) per group (`HG4-16R`) with per-group FP16 scales, requiring zero calibration dataset and packing `.hg4` tensor shards (`weights/*.hg4` + `hg4_manifest.json`) via C11 `hg4_fast_packer`.
