@@ -63,38 +63,12 @@ Most engines force a trade-off: `llama.cpp` fits on consumer GPUs but lacks pers
 
 ---
 
-## Converted Hugging Face `HG4` Model Catalog (30+ Public Models)
+## Pre-Converted `HG4` Models on Hugging Face
 
-`hg4-engine` is model-independent — all models below have been converted to `HG4` and published publicly on Hugging Face (or convert any new model via `hg4 convert` / [`Santhoshsathish94/hg4-my-repo`](https://huggingface.co/spaces/Santhoshsathish94/hg4-my-repo)):
+Browse all **30+ public `HG4` models** (from `2B` edge omni to `8B–35B` single-GPU LLMs, `120B–1T` frontier MoE models like `Nemotron-120B` & `Kimi-K3.1-Pro`, and vision/video DiTs) directly on Hugging Face:
 
-### Single-GPU Coding, Reasoning & General LLMs (`8B – 35B`, fits `1× 24 GB` GPU)
-| Model | Parameters / Family | Quantization | Hugging Face Repo |
-| :--- | :--- | :--- | :--- |
-| **Muse-Glimmer-1.5-30B** | 30B Dense (Apache 2.0, `18.7 GiB`, `0.9960` cos) | `HG4-16R` | [`Santhoshsathish94/Muse-Glimmer-1.5-30B-HG4`](https://huggingface.co/Santhoshsathish94/Muse-Glimmer-1.5-30B-HG4) |
-| **Qwen4-35B-A3B** | 35B MoE (3B active, GDN + QSA + MTP, `22.4 GB` VRAM) | `HG4-16R-OP` | [`Santhoshsathish94/Qwen4-35B-A3B-HG4-16R-OP`](https://huggingface.co/Santhoshsathish94/Qwen4-35B-A3B-HG4-16R-OP) |
-| **Qwen3.6-35B-A3B** | 35B MoE + Harness LoRA Adapter | `HG4-16R-OP` | [`Santhoshsathish94/Qwen3.6-35B-A3B-HG4-16R-OP`](https://huggingface.co/Santhoshsathish94/Qwen3.6-35B-A3B-HG4-16R-OP) |
-| **Goedel-Prover-V2-32B** | 32B Dense (Lean 4 Theorem Proving) | `HG4-16R` | [`Santhoshsathish94/Goedel-Prover-V2-32B-HG4-16R`](https://huggingface.co/Santhoshsathish94/Goedel-Prover-V2-32B-HG4-16R) |
-| **Mistral-Small-3.2-24B-Instruct** | 24B Dense (`13.2 GB` VRAM verified live) | `HG4-16R` | [`Santhoshsathish94/Mistral-Small-3.2-24B-Instruct-2506-HG4-16R`](https://huggingface.co/Santhoshsathish94/Mistral-Small-3.2-24B-Instruct-2506-HG4-16R) |
-| **Falcon3-10B-Instruct** | 10B Dense | `HG4-16R` | [`Santhoshsathish94/Falcon3-10B-Instruct-HG4-16R`](https://huggingface.co/Santhoshsathish94/Falcon3-10B-Instruct-HG4-16R) |
-| **Meta-Llama-3.1-8B-Instruct** | 8B Dense (`5.0 GB` VRAM verified live) | `HG4-16R` | [`Santhoshsathish94/Meta-Llama-3.1-8B-Instruct-HG4-16R`](https://huggingface.co/Santhoshsathish94/Meta-Llama-3.1-8B-Instruct-HG4-16R) |
-| **DeepSeek-R1-0528-Qwen3-8B** | 8B Reasoning Dense | `HG4-16R` | [`Santhoshsathish94/DeepSeek-R1-0528-Qwen3-8B-HG4-16R`](https://huggingface.co/Santhoshsathish94/DeepSeek-R1-0528-Qwen3-8B-HG4-16R) |
-| **Nemotron-Nano-8B** | 8B Dense | `HG4-16R` | [`Santhoshsathish94/nemotron-nano-8b-hg4`](https://huggingface.co/Santhoshsathish94/nemotron-nano-8b-hg4) |
-
-### Frontier Multi-GPU LLMs (`120B – 1T`)
-| Model | Parameters / Family | Quantization | Hugging Face Repo |
-| :--- | :--- | :--- | :--- |
-| **Kimi-K3.1-Pro (1T)** | 1T MoE (Hot `HG4` + Cold `HG2` K31H tiering) | `HG4-OP` + `HG2` | [`Santhoshsathish94/Kimi-K3.1-Pro-K31H-Hot-HG4-OP`](https://huggingface.co/Santhoshsathish94/Kimi-K3.1-Pro-K31H-Hot-HG4-OP) |
-| **Nemotron-3.5-Super-VL-120B** | 120B Mamba2 + MoE + MTP (`65 GB` total) | `HG4-16R-OP` | [`Santhoshsathish94/Nemotron-3.5-Super-VL-120B-HG4-16R-OP`](https://huggingface.co/Santhoshsathish94/Nemotron-3.5-Super-VL-120B-HG4-16R-OP) |
-
-### Edge, Omni, Vision, Video & Forecasting Models
-| Model | Modality | Quantization | Hugging Face Repo |
-| :--- | :--- | :--- | :--- |
-| **LFM3-Omni-2B** | 2B Audio + Text Edge Omni (CPU AVX2 / Phone) | `HG4-16R` | [`Santhoshsathish94/LFM3-Omni-2B-HG4-16R`](https://huggingface.co/Santhoshsathish94/LFM3-Omni-2B-HG4-16R) |
-| **Wan2.2-TI2V-5B** | Text/Image-to-Video DiT | `HG4 / HG8` | [`Santhoshsathish94/Wan2.2-TI2V-5B-HG`](https://huggingface.co/Santhoshsathish94/Wan2.2-TI2V-5B-HG) |
-| **Qwen-Image-Edit-2511-Lightning** | Image-to-Image DiT | `HG4-16R` | [`Santhoshsathish94/Qwen-Image-Edit-2511-Lightning-HG4-16R`](https://huggingface.co/Santhoshsathish94/Qwen-Image-Edit-2511-Lightning-HG4-16R) |
-| **VJEPA2-ViTg** | Video / Vision World Encoder | `HG4-16R` | [`Santhoshsathish94/VJEPA2-ViTg-HG4-16R`](https://huggingface.co/Santhoshsathish94/VJEPA2-ViTg-HG4-16R) |
-| **Chronos-Bolt-Base** | Time-Series Forecasting | `HG4-16R` | [`Santhoshsathish94/Chronos-Bolt-Base-HG4-16R`](https://huggingface.co/Santhoshsathish94/Chronos-Bolt-Base-HG4-16R) |
-| **Clover-Meeting-Ear** | Local Speech / Audio | `HG4` | [`Santhoshsathish94/Clover-Meeting-Ear-HG4`](https://huggingface.co/Santhoshsathish94/Clover-Meeting-Ear-HG4) |
+- **All `HG4` Models:** [**`huggingface.co/Santhoshsathish94`**](https://huggingface.co/Santhoshsathish94)
+- **1-Click Zero-Server Converter Space:** [**`huggingface.co/spaces/Santhoshsathish94/hg4-my-repo`**](https://huggingface.co/spaces/Santhoshsathish94/hg4-my-repo)
 
 ---
 
