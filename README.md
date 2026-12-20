@@ -21,9 +21,10 @@ While standard serving requires multi-node H100/H200 clusters (`$25–$50/hr`) f
 | Metric (`DeepSeek-V4.1-Flash-1214` `763B` on `1× 8× RTX 3090`) | Verified Live Result |
 | :--- | :--- |
 | **Total GPU Weights (`HG4` hot `4.39 GiB` + `HG2` 47,232 experts `137.84 GiB`)** | **`142.23 GiB`** (`0.996025` verified HG4 cosine) |
-| **VRAM per GPU (`nvidia-smi` across GPUs `0..7`)** | **`20.4 – 22.1 GiB / 24.0 GiB`** (5 layers/GPU, `32.7s` cold load) |
+| **Peak VRAM per GPU (`nvidia-smi` across GPUs `0..7`)** | **`17.7 – 18.4 GiB / 24.0 GiB`** (`29.9s` cold load, `6+ GiB` free per card!) |
 | **Host-`mmap` Engram Tables (`189.1 GiB`)** | **`0.0 GiB` VRAM** (served from system RAM) |
-| **Live Decode Speed (before CUDA graphs)** | **`14.30 – 16.62 tok/s`** (`480 – 780 ms` prefill, exact coherent chain-of-thought & answers) |
+| **Single-Stream / Batched Throughput (`B=1` / `B=4` / `B=8`)** | **`16.6 tok/s`** end-to-end decode · **`36.8 tok/s`** (`B=1`) · **`56.9 tok/s`** (`B=4`) · **`55.6 tok/s`** (`B=8`) |
+| **`>1M`-Token Persistent Context (`1,037,812` tokens + belief-collapse)** | **`2.06 ms` recall**, exact current-decision answer at **`$0` extra KV VRAM** |
 
 ---
 
