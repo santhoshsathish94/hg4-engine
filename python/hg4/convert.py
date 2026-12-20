@@ -14,7 +14,12 @@ from typing import Any
 
 import numpy as np
 
-from .backend import SUPPORTED_ARCHITECTURES, load_fast_packer
+from .backend import SUPPORTED_ARCHITECTURES as _BACKEND_SUPPORTED_ARCHITECTURES, load_fast_packer
+
+SUPPORTED_ARCHITECTURES: tuple[str, ...] = (
+    *_BACKEND_SUPPORTED_ARCHITECTURES,
+    "MuseGlimmerForConditionalGeneration",
+)
 
 MAGIC_HG4R = b"HG4R"
 
