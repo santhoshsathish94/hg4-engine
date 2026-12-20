@@ -1,0 +1,44 @@
+[
+  {
+    "id": "math_mul",
+    "local_ok": true,
+    "local_s": 2.06,
+    "tok_s": 19.87,
+    "local_ans": "391"
+  },
+  {
+    "id": "math_mod",
+    "local_ok": true,
+    "local_s": 11.92,
+    "tok_s": 7.56,
+    "local_ans": "12"
+  },
+  {
+    "id": "math_seq",
+    "local_ok": true,
+    "local_s": 8.92,
+    "tok_s": 7.6,
+    "local_ans": "55"
+  },
+  {
+    "id": "logic_bool",
+    "local_ok": true,
+    "local_s": 8.07,
+    "tok_s": 8.98,
+    "local_ans": "No"
+  },
+  {
+    "id": "json_tool",
+    "local_ok": true,
+    "local_s": 16.27,
+    "tok_s": 5.99,
+    "local_ans": "{\"action\":\"deploy\",\"replicas\":8}"
+  },
+  {
+    "id": "code_prime",
+    "local_ok": false,
+    "local_s": 122.31,
+    "tok_s": 1.8,
+    "local_ans": "We need answer concise Python function is_prime(n inside one python block. Handle n <=1. Need likely simple primality test. Need concise. Could use trial division optimized sqrt. Need handle n <=1 false. Need concise cod"
+  }
+]
