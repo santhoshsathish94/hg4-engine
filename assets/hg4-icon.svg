@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-label="HG4 Icon">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14532D"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="144" height="144" rx="32" fill="url(#g)"/>
+  <g transform="translate(30, 30)">
+    <rect x="0"  y="0"  width="21" height="21" rx="5" fill="#4ADE80"/>
+    <rect x="26" y="0"  width="21" height="21" rx="5" fill="#4ADE80"/>
+    <rect x="52" y="0"  width="21" height="21" rx="5" fill="#4ADE80"/>
+    <rect x="78" y="0"  width="21" height="21" rx="5" fill="#4ADE80"/>
+    <rect x="0"  y="26" width="21" height="21" rx="5" fill="#4ADE80"/>
+    <rect x="26" y="26" width="21" height="21" rx="5" fill="#93C5FD" opacity="0.32"/>
+    <rect x="52" y="26" width="21" height="21" rx="5" fill="#60A5FA"/>
+    <rect x="78" y="26" width="21" height="21" rx="5" fill="#93C5FD" opacity="0.32"/>
+    <rect x="0"  y="52" width="21" height="21" rx="5" fill="#4ADE80"/>
+    <rect x="26" y="52" width="21" height="21" rx="5" fill="#60A5FA"/>
+    <rect x="52" y="52" width="21" height="21" rx="5" fill="#93C5FD" opacity="0.32"/>
+    <rect x="78" y="52" width="21" height="21" rx="5" fill="#93C5FD" opacity="0.32"/>
+    <rect x="0"  y="78" width="21" height="21" rx="5" fill="#4ADE80"/>
+    <rect x="26" y="78" width="21" height="21" rx="5" fill="#93C5FD" opacity="0.32"/>
+    <rect x="52" y="78" width="21" height="21" rx="5" fill="#93C5FD" opacity="0.32"/>
+    <rect x="78" y="78" width="21" height="21" rx="5" fill="#4ADE80"/>
+  </g>
+</svg>

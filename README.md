@@ -1,9 +1,16 @@
-# HG4 Engine (`hg4`)
+<p align="center">
+  <img src="assets/hg4-banner.svg" alt="HG4 Engine — C11 + CUDA Hadamard-Grouped 4-bit Inference Engine" width="840">
+</p>
 
-**Run 35B MoE models on one 24 GB GPU with 28.7× faster warm-prefix TTFT and per-slot KV state isolation — in a single C11 + CUDA binary with an OpenAI-compatible API.**
+<p align="center">
+  <strong>Run 35B MoE models on one 24 GB GPU at 119.9 tok/s single-stream (MTP) and 483 tok/s across 32 slots — with 28.7× faster warm-prefix TTFT and unlimited persistent SQL context — in a single C11 + CUDA binary.</strong>
+</p>
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Platform: Linux CUDA](https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20CUDA%20sm__86%2F89-green.svg)](#roadmap)
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
+  <a href="#roadmap"><img src="https://img.shields.io/badge/Platform-Linux%20x86__64%20%7C%20CUDA%20sm__86%2F89-green.svg" alt="Platform"></a>
+  <a href="https://huggingface.co/spaces/Santhoshsathish94/hg4-my-repo"><img src="https://img.shields.io/badge/HF%20Space-hg4--my--repo-yellow.svg" alt="HF Space"></a>
+</p>
 
 ---
 
@@ -40,10 +47,10 @@ Most engines force a trade-off: `llama.cpp` runs small on consumer GPUs but stal
 | Advantage | Typical Engine (`vLLM` / `llama.cpp`) on 1× 24 GB GPU | **`hg4-engine` + Context System** on 1× 24 GB GPU |
 | :--- | :--- | :--- |
 | **35B Model Footprint** | BF16 (`70 GB`) OOMs; 4-bit `vLLM` leaves almost zero KV room | **`22.4 GB` peak VRAM** (`HG4-16R` deterministic 4-bit, `0.996` cosine, zero calibration / zero PyTorch) |
-| **Single-Prompt Speed** | ~60 tok/s standard decode | **`60.9 tok/s` (`--no-mtp`) → `82.0 tok/s` (`--mtp`)** on 1× RTX 3090 |
+| **Single-Prompt Speed** | ~91–104 tok/s (`llama.cpp`) | **`113.2–119.9 tok/s` raw C (`--mtp`, Split-K)** · **`87.9 tok/s` HTTP SSE** on 1× RTX 3090 |
 | **Batched Multi-Slot Throughput** | Each user/agent pays full weight-read memory bandwidth separately | **`483.3 tok/s` on 1× RTX 3090 (32 slots)** · **`967.3 tok/s` on 2× RTX 3090 (64 slots, 100% linear scaling!)** — e.g. **10 × 100K-token requests batched into 1M effective tokens** on one GPU ([`bench/bench_multislot.py`](bench/bench_multislot.py)) |
 | **Repeated 8k System Prompts** | Re-prefills tool schemas & system prompts every turn (`3.7 s` cold) | **Static Prefix KV Cache:** `3,675 ms` → **`128.2 ms` p50 (`28.7×` faster TTFT)** |
-| **1M-Token Long Sessions** | Raw KV cache OOMs 24 GB VRAM (`~22 GiB` KV alone) | **Constant-VRAM Context Addon:** SQL/graph memory (`<0.4 ms` recall) + `O(1)` GDN linear recurrence keeps **1M-token sessions** in a fixed `4k–8k` hot GPU window at **$0 extra KV VRAM** |
+| **Unlimited (>1M-Token) Persistent Memory** | Raw KV cache OOMs 24 GB VRAM (`~22 GiB` KV alone) | **Verified on 7.3M real CPython tokens + PostgreSQL (`--memory-dsn` / `--memory-db`):** **`1.34 ms`** local FTS5 / **`188.5 ms`** recursive PG supersession-chain recall, **`11.4×` faster TTFT** (`11,279 ms → 986 ms`), flat **`22.3 GB` VRAM** ([`bench/bench_1m_postgres_usecase.py`](bench/bench_1m_postgres_usecase.py)) |
 | **Multi-GPU Scale-Out** | `$18–$24/hr` 8× H100 cluster + NVLink | **Independent 24 GB GPUs (`2× / 4× / 8× RTX 3090`)** over a `4 B/tok` binary socket (**`967 tok/s` measured on 2× 3090** → `~3,866 tok/s` projected on 8× 3090 at `~$1.20/hr`!) |
 
 ### Ready-to-Serve Hugging Face Models (All Verified Live on RTX 3090)
@@ -73,7 +80,8 @@ All three engines were measured on identical **1× NVIDIA GeForce RTX 3090 (24 G
 | **64-Slot Batched Decode (2× RTX 3090)** | **967.29 tok/s** (`483.32 + 483.97`, **100% linear 2×**) | `—` | `—` |
 | **Single-Stream TTFT** | **121.6–123.8 ms** (**1.6×–3.0× lower**) | 199.9–367.0 ms | **OOM** at `16k` & `8k` (`max_len ≈ 5,440`) |
 | **8k Prefix Cache (Cold → Warm p50 TTFT)** | `3,675 ms` → **128.2 ms** (**28.7×** speedup) | `1,562 ms` → 131.8 ms (`11.85×` speedup) | **OOM** (`8k` requires `0.45 GiB > 0.40 GiB` free) |
-| **Single-Stream Decode (`--mtp` / `--no-mtp`)** | `77.1–82.0 tok/s` (`--mtp`) · `60.9 tok/s` (`--no-mtp`) | **90.9–104.3 tok/s** | **OOM** at `16k` & `8k` |
+| **Single-Stream Decode (`--mtp` / `--no-mtp`)** | **113.2–119.9 tok/s** raw C MTP (**+15% vs llama.cpp**) · `87.9 tok/s` HTTP SSE · `82.0–83.0 tok/s` no-MTP | `90.9–104.3 tok/s` | **OOM** at `16k` & `8k` |
+| **7.3M-Token Real CPython + PostgreSQL** | **`188.5 ms`** recursive SQL recall · **`985.8 ms`** TTFT (**11.4×** faster than raw tail) · **`22.3 GB`** flat VRAM | Raw `16k` tail forgets cross-year facts (`11.3 s` TTFT) | **OOM** |
 | **Peak VRAM (32 slots, `16k` ctx)** | **22,926 MiB** (`22.4 GB`) | **22,848 MiB** (`22.3 GB`) | **24,361 MiB** (OOM during profiling) |
 | **BF16 `hg4 convert --verify` (`Qwen/Qwen3-0.6B`)** | **0.996001** cosine similarity (zero PyTorch) | `—` | `—` |
 | **BF16 `hg4 convert --verify` (`Muse-Glimmer-1.5-30B`)** | **0.996005** cosine (`55.5 GiB` → **`18.7 GiB`**) | `—` | `—` |
