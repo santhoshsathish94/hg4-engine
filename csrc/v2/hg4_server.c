@@ -113,6 +113,7 @@ typedef struct {
     int     default_max_tokens;
     char    host[64];
     int     port;
+    int     tsock_port;
     int     queue_size;
     int32_t eos_ids[16];
     int     n_eos;
@@ -145,6 +146,7 @@ static int load_cfg_json(const char *path, srv_cfg_t *c) {
     json_get_str(buf, "backend", c->backend, sizeof(c->backend));
     json_get_str(buf, "host", c->host, sizeof(c->host));
     c->port               = json_get_int(buf, "port", c->port);
+    c->tsock_port         = json_get_int(buf, "tsock_port", 0);
     c->slots              = json_get_int(buf, "slots", c->slots);
     c->kv_cap             = json_get_int(buf, "kv_cap", c->kv_cap);
     c->workers            = json_get_int(buf, "workers", 0);
@@ -401,6 +403,96 @@ static void send_all(int fd, const char *buf, size_t n) {
     }
 }
 
+static int recv_exact(int fd, void *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = recv(fd, (char *)buf + got, n - got, 0);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+/* Native binary tsock:// handler — persistent connection, zero HTTP, zero JSON!
+ * Request:  [uint32 magic=0x4B4F5448 | uint32 req_id | uint32 max_tokens | uint32 n_prompt | int32 prompt_ids[n_prompt]]
+ * Response: [uint32 req_id | uint32 n_out | int32 token_ids[n_out]] */
+static void *tsock_conn_main(void *arg) {
+    conn_ctx_t *cc = (conn_ctx_t *)arg;
+    int fd = cc->fd;
+    const srv_cfg_t *cfg = cc->cfg;
+    work_queue_t *wq = cc->wq;
+    free(cc);
+
+    uint32_t hdr[4];
+    while (!g_stop && recv_exact(fd, hdr, sizeof(hdr)) == 0) {
+        if (hdr[0] != 0x4B4F5448u) break; /* "HTOK" */
+        uint32_t req_id   = hdr[1];
+        int max_tok       = (hdr[2] > 0) ? (int)hdr[2] : cfg->default_max_tokens;
+        uint32_t n_prompt = hdr[3];
+        if (n_prompt == 0 || n_prompt > 8192u) break;
+
+        int32_t *pids = (int32_t *)malloc((size_t)n_prompt * sizeof(int32_t));
+        if (!pids || recv_exact(fd, pids, (size_t)n_prompt * sizeof(int32_t)) != 0) {
+            free(pids);
+            break;
+        }
+        int out_cap = (max_tok > 0 && max_tok < cfg->kv_cap) ? max_tok : cfg->kv_cap;
+        work_item_t *it = (work_item_t *)calloc(1, sizeof(work_item_t));
+        it->prompt_ids = pids;
+        it->n_prompt   = (int)n_prompt;
+        it->max_tokens = max_tok;
+        it->t_enq      = now_ms();
+        it->out_ids    = (int32_t *)malloc((size_t)out_cap * sizeof(int32_t));
+        pthread_mutex_init(&it->mu, NULL);
+        pthread_cond_init(&it->cv, NULL);
+
+        wq_push(wq, it);
+
+        pthread_mutex_lock(&it->mu);
+        while (!it->done && !g_stop) pthread_cond_wait(&it->cv, &it->mu);
+        pthread_mutex_unlock(&it->mu);
+
+        uint32_t rhdr[2] = { req_id, (uint32_t)(it->err ? 0 : it->n_out) };
+        send_all(fd, (const char *)rhdr, sizeof(rhdr));
+        if (!it->err && it->n_out > 0) {
+            send_all(fd, (const char *)it->out_ids, (size_t)it->n_out * sizeof(int32_t));
+        }
+
+        pthread_cond_destroy(&it->cv);
+        pthread_mutex_destroy(&it->mu);
+        free(it->out_ids);
+        free(it);
+        free(pids);
+    }
+    close(fd);
+    return NULL;
+}
+
+static void *tsock_accept_main(void *arg) {
+    conn_ctx_t *ac = (conn_ctx_t *)arg;
+    int sfd = ac->fd;
+    const srv_cfg_t *cfg = ac->cfg;
+    work_queue_t *wq = ac->wq;
+    free(ac);
+
+    while (!g_stop) {
+        int cfd = accept(sfd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        int nodelay = 1;
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        conn_ctx_t *cc = (conn_ctx_t *)malloc(sizeof(conn_ctx_t));
+        cc->fd = cfd; cc->cfg = cfg; cc->wq = wq;
+        pthread_t cth;
+        pthread_create(&cth, NULL, tsock_conn_main, cc);
+        pthread_detach(cth);
+    }
+    close(sfd);
+    return NULL;
+}
+
 static void *conn_main(void *arg) {
     conn_ctx_t *cc = (conn_ctx_t *)arg;
     int fd = cc->fd;
@@ -566,6 +658,28 @@ int main(int argc, char **argv) {
 
     printf("[hg4-server C11] Listening on http://%s:%d (model=%s, backend=%s, workers=%d, slots=%d, kv_cap=%d)\n",
            cfg.host, cfg.port, cfg.model, cfg.backend, nw, cfg.slots, cfg.kv_cap);
+    if (cfg.tsock_port > 0) {
+        int tfd = socket(AF_INET, SOCK_STREAM, 0);
+        int topt = 1;
+        setsockopt(tfd, SOL_SOCKET, SO_REUSEADDR, &topt, sizeof(topt));
+        struct sockaddr_in taddr;
+        memset(&taddr, 0, sizeof(taddr));
+        taddr.sin_family = AF_INET;
+        taddr.sin_port   = htons((uint16_t)cfg.tsock_port);
+        inet_pton(AF_INET, cfg.host, &taddr.sin_addr);
+        if (bind(tfd, (struct sockaddr *)&taddr, sizeof(taddr)) == 0 && listen(tfd, cfg.queue_size) == 0) {
+            conn_ctx_t *ac = (conn_ctx_t *)malloc(sizeof(conn_ctx_t));
+            ac->fd = tfd; ac->cfg = &cfg; ac->wq = &wq;
+            pthread_t tth;
+            pthread_create(&tth, NULL, tsock_accept_main, ac);
+            pthread_detach(tth);
+            printf("[hg4-server C11] Binary tsock:// listening on %s:%d (zero HTTP, zero JSON, 4B/tok)\n",
+                   cfg.host, cfg.tsock_port);
+        } else {
+            perror("tsock bind/listen");
+            close(tfd);
+        }
+    }
     fflush(stdout);
 
     while (!g_stop) {
