@@ -410,9 +410,26 @@ static void *conn_main(void *arg) {
 
     char *req = (char *)malloc(65536);
     if (!req) { close(fd); return NULL; }
-    ssize_t n = recv(fd, req, 65535, 0);
-    if (n <= 0) { free(req); close(fd); return NULL; }
-    req[n] = '\0';
+    size_t tot = 0;
+    const char *hdr_end = NULL;
+    size_t need_total = 0;
+    while (tot < 65535) {
+        ssize_t r = recv(fd, req + tot, 65535 - tot, 0);
+        if (r <= 0) break;
+        tot += (size_t)r;
+        req[tot] = '\0';
+        if (!hdr_end) {
+            hdr_end = strstr(req, "\r\n\r\n");
+            if (hdr_end) {
+                const char *cl = strstr(req, "Content-Length:");
+                if (!cl) cl = strstr(req, "content-length:");
+                size_t clen = cl ? (size_t)strtoul(cl + 15, NULL, 10) : 0;
+                need_total = (size_t)(hdr_end - req) + 4u + clen;
+            }
+        }
+        if (hdr_end && tot >= need_total) break;
+    }
+    if (tot == 0) { free(req); close(fd); return NULL; }
 
     if (strncmp(req, "GET /health", 11) == 0) {
         char body[512];
