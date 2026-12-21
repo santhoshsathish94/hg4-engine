@@ -1356,7 +1356,23 @@ static void free_graph_entry(hg4_cuda_graph_entry_t *e) {
 
 static int cuda_graph_exec(void *ctx, uint64_t key, const hg4_op_desc_t *ops, int n_ops, int stream) {
     hg4_cuda_ctx_t *c = (hg4_cuda_ctx_t *)ctx;
-    if (!c || !ops || n_ops < 0) return -1;
+    if (!c || n_ops < 0) return -1;
+    if (!ops && n_ops == 0) {
+        /* Fast-path direct replay of an already-captured graph by key (zero memcmp!) */
+        if (c->disable_graphs) return -2;
+        cudaSetDevice(c->dev);
+        cudaStream_t s = get_stream(c, stream);
+        for (int i = 0; i < HG4_CUDA_GRAPH_CACHE; ++i) {
+            if (c->graphs[i].in_use && c->graphs[i].key == key && c->graphs[i].n_chunks > 0) {
+                for (int ch = 0; ch < c->graphs[i].n_chunks; ++ch) {
+                    if (cudaGraphLaunch(c->graphs[i].chunks[ch], s) != cudaSuccess) return -1;
+                }
+                return 0;
+            }
+        }
+        return -2; /* Not yet captured — caller falls through to normal build+capture */
+    }
+    if (!ops) return -1;
     if (n_ops == 0) return 0;
 
     if (c->disable_graphs) {

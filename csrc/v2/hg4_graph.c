@@ -651,9 +651,54 @@ static uint64_t hash_graph_key(uint32_t n_tok_bucket, const hg4_op_desc_t *ops, 
     return h;
 }
 
+typedef struct {
+    const hg4_model_t *m;
+    hg4_memory_pool_t *pool;
+    uint32_t           n_tok;
+    int                use_slot_mask;
+    uint64_t           gkey;
+    void              *arg_ptr;
+    int                hits;
+} hg4_fast_replay_t;
+
+static hg4_fast_replay_t g_fast_replay;
+
 static int hg4_forward_impl(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t *b,
                             float *logits_out, int32_t *argmax_out) {
     if (!m || !pool || !b || pool->n_be <= 0 || !pool->backends) return -1;
+
+    /* Fast-path replay for single-GPU argmax decode (skips calloc, 100k strcmp tensor lookups, and op memcmp) */
+    if (argmax_out && !logits_out && pool->n_be == 1 && b->n > 0 && b->n <= 64u &&
+        is_gpu_backend(&pool->backends[0]) && pool->backends[0].i->graph_exec &&
+        g_fast_replay.m == m && g_fast_replay.pool == pool && g_fast_replay.n_tok == b->n &&
+        g_fast_replay.arg_ptr != NULL && g_fast_replay.hits >= 3) {
+        int multi_slot_fp = 0;
+        if (b->seq_mask && pool->cell_seq && pool->cell_pos && pool->kv_cap > 0) {
+            for (uint32_t i = 0; i < b->n; ++i) {
+                if (b->seq_mask[i] != 0ULL && b->seq_mask[i] != 1ULL) { multi_slot_fp = 1; break; }
+            }
+        }
+        if (multi_slot_fp == g_fast_replay.use_slot_mask && !multi_slot_fp) {
+            const hg4_backend_t *be = &pool->backends[0];
+            if (b->tok && g_arenas[0].d_tok) {
+                be->i->copy_async(be->ctx, g_arenas[0].d_tok, b->tok, (size_t)b->n * sizeof(int32_t), HG4_CPY_H2D, 0);
+            }
+            if (b->pos && g_arenas[0].d_pos) {
+                be->i->copy_async(be->ctx, g_arenas[0].d_pos, b->pos, (size_t)b->n * sizeof(int32_t), HG4_CPY_H2D, 0);
+            }
+            if (be->i->graph_exec(be->ctx, g_fast_replay.gkey, NULL, 0, 0) == 0) {
+                int32_t all_arg[64];
+                be->i->copy_async(be->ctx, all_arg, g_fast_replay.arg_ptr, (size_t)b->n * sizeof(int32_t), HG4_CPY_D2H, 0);
+                if (be->i->synchronize) be->i->synchronize(be->ctx, 0);
+                size_t out_row = 0;
+                for (uint32_t ti = 0; ti < b->n; ++ti) {
+                    int want = b->out ? (b->out[ti] != 0) : (ti == b->n - 1u);
+                    if (want) argmax_out[out_row++] = all_arg[ti];
+                }
+                return 0;
+            }
+        }
+    }
 
     const hg4_arch_t *arch = hg4_find_arch(m->arch);
     if (!arch || !arch->build_layer) return -1;
@@ -926,6 +971,21 @@ static int hg4_forward_impl(const hg4_model_t *m, hg4_memory_pool_t *pool, const
     }
 
     if (rc == 0 && argmax_out && arg_val && b->n > 0) {
+        if (!logits_out && pool->n_be == 1 && b->n <= 64u && is_gpu_backend(&pool->backends[0])) {
+            if (g_fast_replay.m == m && g_fast_replay.pool == pool && g_fast_replay.n_tok == b->n &&
+                g_fast_replay.use_slot_mask == g.use_slot_mask && g_fast_replay.gkey == gkey) {
+                g_fast_replay.hits++;
+                g_fast_replay.arg_ptr = arg_val->ptr;
+            } else {
+                g_fast_replay.m             = m;
+                g_fast_replay.pool          = pool;
+                g_fast_replay.n_tok         = b->n;
+                g_fast_replay.use_slot_mask = g.use_slot_mask;
+                g_fast_replay.gkey          = gkey;
+                g_fast_replay.arg_ptr       = arg_val->ptr;
+                g_fast_replay.hits          = 1;
+            }
+        }
         const hg4_backend_t *be = (arg_val->dev >= 0 && arg_val->dev < pool->n_be) ? &pool->backends[arg_val->dev] : NULL;
         int32_t *all_arg = (int32_t *)malloc((size_t)b->n * sizeof(int32_t));
         if (all_arg) {
