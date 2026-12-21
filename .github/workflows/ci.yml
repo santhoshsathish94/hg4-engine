@@ -23,8 +23,8 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - name: Build CPU shared libraries
-        run: make cpu
+      - name: Build CPU shared libraries (v1 + v2)
+        run: make cpu v2
 
       - name: Install Python package and test dependencies
         run: |
@@ -34,8 +34,13 @@ jobs:
       - name: Verify hg4 CLI info
         run: hg4 info
 
-      - name: Run pytest suite
-        run: pytest tests/test_hg4_cli.py -v
+      - name: Run HG4 v2 C11 + ASAN test suite
+        run: make test-v2 PYTHON=python
 
-      - name: Syntax-check benchmark script
-        run: bash -n bench/bench.sh
+      - name: Run pytest suite
+        run: pytest tests/test_hg4_cli.py tests/test_memory_addon.py -v
+
+      - name: Syntax-check benchmark script and HG4F packer
+        run: |
+          bash -n bench/bench.sh
+          python -m py_compile python/hg4/pack_hg4f.py python/hg4/hg4f_writer.py
