@@ -409,78 +409,74 @@ class UniversalEngineAdapter:
             }
 
 
+class _V2WorkItem:
+    """Decoupled work item placed into the shared queue for any independent worker to pick up."""
+
+    def __init__(self, msgs: list[dict[str, Any]], max_tokens: int) -> None:
+        self.msgs = msgs
+        self.max_tokens = max(1, int(max_tokens))
+        self.t_enqueued = time.perf_counter_ns()
+        self.q: "queue.Queue[dict[str, Any] | None]" = queue.Queue()
+
+
 class _V2SlotReq:
-    """In-flight request tracked by HG4V2EngineAdapter's continuous multi-slot worker."""
+    """In-flight slot owned exclusively by one independent worker."""
 
     def __init__(
         self,
         slot_id: int,
+        item: _V2WorkItem,
         prompt_ids: list[int],
         start_pos: int,
-        max_tokens: int,
         prefix_hit: bool,
+        worker_id: int,
     ) -> None:
         self.slot_id = slot_id
+        self.item = item
         self.prompt_ids = prompt_ids
         self.start_pos = start_pos
-        self.max_tokens = max(1, int(max_tokens))
+        self.max_tokens = item.max_tokens
         self.prefix_hit = prefix_hit
-        self.prefilled = False
+        self.worker_id = worker_id
         self.next_tok = 0
         self.pos = start_pos + len(prompt_ids)
         self.gen_ids: list[int] = []
         self.batch_max = 1
-        self.t_start = time.perf_counter_ns()
         self.pf_ms = 0.0
-        self.q: "queue.Queue[dict[str, Any] | None]" = queue.Queue()
+        self.q = item.q
 
 
-class HG4V2EngineAdapter:
-    """Opt-in HG4 v2 Universal Runtime adapter with real continuous multi-slot clubbing + zero-copy seq_cp prefix cache."""
+class _V2IndependentWorker:
+    """Autonomous worker owning its own HG4V2Session; pulls batches from the shared queue with zero cross-worker waiting."""
 
     def __init__(
         self,
+        worker_id: int,
+        work_q: "queue.Queue[_V2WorkItem | None]",
         hg4_file: Path,
-        model_id: str,
-        slots: int = 32,
-        prefix_cache: bool = True,
-        backend: str = "cpu",
-        devs: list[int] | None = None,
-        kv_cap: int = 2048,
+        backend: str,
+        dev: int,
+        slots: int,
+        kv_cap: int,
+        prefix_cache: bool,
+        tok: Any,
     ) -> None:
-        self.model_id = model_id
+        self.worker_id = worker_id
+        self.work_q = work_q
         self.slots = max(2, min(int(slots), 63))
         self.prefix_cache = prefix_cache
-        self.gpu_resident = backend != "cpu"
-        self._cond = threading.Condition()
-        self._free_slots: list[int] = list(range(1, self.slots))
-        self._pending: list[_V2SlotReq] = []
-        self._active: list[_V2SlotReq] = []
+        self._tok = tok
         self._stopped = False
+        self._free_slots: list[int] = list(range(1, self.slots))
+        self._active: list[_V2SlotReq] = []
         self._sys_hash = ""
         self._sys_len = 0
         self.session = HG4V2Session(
-            hg4_file, backend=backend, devs=devs or [0], kv_cap=kv_cap, n_slots=self.slots
+            hg4_file, backend=backend, devs=[dev], kv_cap=kv_cap, n_slots=self.slots
         )
-        self._tok = None
-        tok_json = hg4_file.parent / "tokenizer.json"
-        if tok_json.is_file():
-            try:
-                from tokenizers import Tokenizer
-
-                self._tok = Tokenizer.from_file(str(tok_json))
-            except Exception:
-                self._tok = None
         self._eos_ids = {128001, 128009, 2} if self.session.vocab_size > 256 else set()
-        self._worker = threading.Thread(target=self._batch_loop, daemon=True)
-        self._worker.start()
-
-    def close(self) -> None:
-        with self._cond:
-            self._stopped = True
-            self._cond.notify_all()
-        self._worker.join(timeout=2.0)
-        self.session.close()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
 
     def _encode(self, text: str) -> list[int]:
         if self._tok is not None:
@@ -519,14 +515,13 @@ class HG4V2EngineAdapter:
         full = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in msgs) + "\nassistant:"
         return self._encode(full), 0, False
 
-    def _finish_req(self, r: _V2SlotReq) -> None:
+    def _finish(self, r: _V2SlotReq) -> None:
         self.session.seq_rm(r.slot_id, 0, -1)
-        tot_ms = (time.perf_counter_ns() - r.t_start) / 1e6
-        full_text = self._decode(r.gen_ids)
+        tot_ms = (time.perf_counter_ns() - r.item.t_enqueued) / 1e6
         r.q.put(
             {
                 "event": "done",
-                "text": full_text,
+                "text": self._decode(r.gen_ids),
                 "meta": {
                     "prompt_tokens": r.start_pos + len(r.prompt_ids),
                     "completion_tokens": len(r.gen_ids),
@@ -534,29 +529,40 @@ class HG4V2EngineAdapter:
                     "total_ms": round(tot_ms, 2),
                     "prefix_hit": r.prefix_hit,
                     "clubbed_batch_max": r.batch_max,
+                    "worker_id": r.worker_id,
                     "backend": "hg4_v2",
                 },
             }
         )
         r.q.put(None)
-        with self._cond:
-            self._free_slots.append(r.slot_id)
-            self._cond.notify_all()
+        self._free_slots.append(r.slot_id)
 
-    def _batch_loop(self) -> None:
+    def _run(self) -> None:
         vocab = self.session.vocab_size
         while True:
-            with self._cond:
-                while not self._stopped and not self._pending and not self._active:
-                    self._cond.wait(timeout=0.05)
-                if self._stopped and not self._pending and not self._active:
-                    return
-                new_reqs = list(self._pending)
-                self._pending.clear()
-
-            # 1. Prefill newly arrived requests into their isolated slots
-            for r in new_reqs:
+            # Drain available work items up to free slot capacity (non-blocking if already decoding)
+            pulled: list[_V2WorkItem] = []
+            while self._free_slots:
                 try:
+                    if not self._active and not pulled:
+                        item = self.work_q.get(timeout=0.05)
+                    else:
+                        item = self.work_q.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None:
+                    self._stopped = True
+                    break
+                pulled.append(item)
+
+            if self._stopped and not pulled and not self._active:
+                return
+
+            for item in pulled:
+                slot_id = self._free_slots.pop(0)
+                try:
+                    prompt_ids, start_pos, hit = self._prepare_prefix(item.msgs, slot_id)
+                    r = _V2SlotReq(slot_id, item, prompt_ids, start_pos, hit, self.worker_id)
                     t0 = time.perf_counter_ns()
                     n = len(r.prompt_ids)
                     logits = self.session.forward(
@@ -567,28 +573,24 @@ class HG4V2EngineAdapter:
                     )
                     r.pf_ms = (time.perf_counter_ns() - t0) / 1e6
                     r.next_tok = max(range(len(logits)), key=lambda i: logits[i])
-                    r.prefilled = True
                     if r.next_tok in self._eos_ids:
-                        self._finish_req(r)
+                        self._finish(r)
                     else:
                         r.gen_ids.append(r.next_tok)
                         r.q.put({"event": "token", "text": self._decode([r.next_tok])})
                         if len(r.gen_ids) >= r.max_tokens:
-                            self._finish_req(r)
+                            self._finish(r)
                         else:
                             self._active.append(r)
                 except Exception as exc:
-                    r.q.put({"event": "error", "message": str(exc)})
-                    r.q.put(None)
-                    self.session.seq_rm(r.slot_id, 0, -1)
-                    with self._cond:
-                        self._free_slots.append(r.slot_id)
-                        self._cond.notify_all()
+                    item.q.put({"event": "error", "message": str(exc)})
+                    item.q.put(None)
+                    self.session.seq_rm(slot_id, 0, -1)
+                    self._free_slots.append(slot_id)
 
             if not self._active:
                 continue
 
-            # 2. Club ALL active decoding slots into ONE single hg4_v2_forward() call!
             batch_reqs = list(self._active)
             B = len(batch_reqs)
             toks = [r.next_tok for r in batch_reqs]
@@ -602,11 +604,8 @@ class HG4V2EngineAdapter:
                     r.q.put({"event": "error", "message": str(exc)})
                     r.q.put(None)
                     self.session.seq_rm(r.slot_id, 0, -1)
+                    self._free_slots.append(r.slot_id)
                 self._active.clear()
-                with self._cond:
-                    for r in batch_reqs:
-                        self._free_slots.append(r.slot_id)
-                    self._cond.notify_all()
                 continue
 
             still_active: list[_V2SlotReq] = []
@@ -617,15 +616,73 @@ class HG4V2EngineAdapter:
                 row = all_logits[idx * vocab : (idx + 1) * vocab]
                 r.next_tok = max(range(len(row)), key=lambda i: row[i])
                 if r.next_tok in self._eos_ids:
-                    self._finish_req(r)
+                    self._finish(r)
                     continue
                 r.gen_ids.append(r.next_tok)
                 r.q.put({"event": "token", "text": self._decode([r.next_tok])})
                 if len(r.gen_ids) >= r.max_tokens:
-                    self._finish_req(r)
+                    self._finish(r)
                 else:
                     still_active.append(r)
             self._active = still_active
+
+    def stop_and_close(self) -> None:
+        self._thread.join(timeout=2.0)
+        self.session.close()
+
+
+class HG4V2EngineAdapter:
+    """Decoupled shared work queue + N independent HG4 v2 workers (zero cross-worker waiting)."""
+
+    def __init__(
+        self,
+        hg4_file: Path,
+        model_id: str,
+        slots: int = 32,
+        prefix_cache: bool = True,
+        backend: str = "cpu",
+        devs: list[int] | None = None,
+        kv_cap: int = 2048,
+        workers: int | None = None,
+    ) -> None:
+        self.model_id = model_id
+        self.slots = max(2, min(int(slots), 63))
+        self.prefix_cache = prefix_cache
+        self.gpu_resident = backend != "cpu"
+        self._work_q: "queue.Queue[_V2WorkItem | None]" = queue.Queue()
+        self._tok = None
+        tok_json = hg4_file.parent / "tokenizer.json"
+        if tok_json.is_file():
+            try:
+                from tokenizers import Tokenizer
+
+                self._tok = Tokenizer.from_file(str(tok_json))
+            except Exception:
+                self._tok = None
+
+        dev_list = devs if devs else [0]
+        n_workers = workers if (workers and workers > 0) else len(dev_list)
+        self._workers: list[_V2IndependentWorker] = [
+            _V2IndependentWorker(
+                worker_id=i,
+                work_q=self._work_q,
+                hg4_file=hg4_file,
+                backend=backend,
+                dev=dev_list[i % len(dev_list)],
+                slots=self.slots,
+                kv_cap=kv_cap,
+                prefix_cache=prefix_cache,
+                tok=self._tok,
+            )
+            for i in range(n_workers)
+        ]
+        self.session = self._workers[0].session
+
+    def close(self) -> None:
+        for _ in self._workers:
+            self._work_q.put(None)
+        for w in self._workers:
+            w.stop_and_close()
 
     def complete_iter(
         self,
@@ -637,19 +694,10 @@ class HG4V2EngineAdapter:
     ) -> Iterator[dict[str, Any]]:
         del temperature
         msgs = _inject_tools_into_messages(messages, tools, tool_choice)
-        with self._cond:
-            while not self._free_slots and not self._stopped:
-                self._cond.wait(timeout=0.05)
-            if self._stopped:
-                raise RuntimeError("HG4V2EngineAdapter is stopped")
-            slot_id = self._free_slots.pop(0)
-            prompt_ids, start_pos, hit = self._prepare_prefix(msgs, slot_id)
-            req = _V2SlotReq(slot_id, prompt_ids, start_pos, max_tokens, hit)
-            self._pending.append(req)
-            self._cond.notify_all()
-
+        item = _V2WorkItem(msgs, max_tokens)
+        self._work_q.put(item)
         while True:
-            ev = req.q.get()
+            ev = item.q.get()
             if ev is None:
                 break
             if ev.get("event") == "error":

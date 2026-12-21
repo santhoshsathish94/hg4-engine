@@ -129,3 +129,26 @@ def test_v2_openai_http_and_sse_server(tmp_path: Path) -> None:
         httpd.shutdown()
         httpd.server_close()
         engine.close()
+
+    # Verify decoupled queue with 2 independent workers pulling batches without waiting on each other
+    from hg4.server import HG4V2EngineAdapter
+
+    multi_engine = HG4V2EngineAdapter(hg4_path, model_id="tiny-2w", slots=4, backend="cpu", workers=2)
+    try:
+        def _run_item(i: int) -> dict:
+            done_ev = {}
+            for ev in multi_engine.complete_iter(
+                [{"role": "system", "content": "sys"}, {"role": "user", "content": f"job-{i}"}],
+                max_tokens=4,
+            ):
+                if ev.get("event") == "done":
+                    done_ev = ev
+            return done_ev
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            outs = list(ex.map(_run_item, range(6)))
+        assert len(outs) == 6
+        assert all(o["meta"]["completion_tokens"] == 4 for o in outs)
+        assert all(o["meta"]["worker_id"] in (0, 1) for o in outs)
+    finally:
+        multi_engine.close()
