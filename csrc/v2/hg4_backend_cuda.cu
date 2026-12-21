@@ -829,6 +829,58 @@ __global__ void cuda_attn_paged_kernel(float *dst, const float *q, const float *
                         ? (cur_pos + 1 < kv_len ? cur_pos + 1 : kv_len)
                         : ((smeta && smeta->n_cells > 0 && smeta->n_cells < kv_len) ? smeta->n_cells : kv_len);
 
+    if (head_dim == 128 && blockDim.x == 32) {
+        /* Ultra-fast 1-warp (32 threads x float4 = 128 dims) path: zero __syncthreads(), zero smem! */
+        int lane = threadIdx.x;
+        float4 q4 = reinterpret_cast<const float4 *>(qh)[lane];
+        float4 o4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float max_score = -1e30f;
+        float sum_exp = 0.0f;
+
+        for (int32_t t = 0; t < t_end; ++t) {
+            if (smeta) {
+                if ((smeta->cell_seq[t] & cur_seq) == 0ULL) continue;
+                if (smeta->cell_pos[t] < 0 || smeta->cell_pos[t] > cur_pos) continue;
+            } else {
+                if (t > cur_pos) continue;
+            }
+            const float4 *kh4 = reinterpret_cast<const float4 *>(k_cache + ((int64_t)t * n_head_kv + h_kv) * 128);
+            const float4 *vh4 = reinterpret_cast<const float4 *>(v_cache + ((int64_t)t * n_head_kv + h_kv) * 128);
+            float4 k4 = __ldg(&kh4[lane]);
+            float4 v4 = __ldg(&vh4[lane]);
+            float dot = q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
+            dot += __shfl_xor_sync(0xffffffffu, dot, 16);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 8);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+            float score = dot * scale;
+
+            if (score > max_score) {
+                float alpha = (sum_exp > 0.0f) ? expf(max_score - score) : 0.0f;
+                sum_exp = sum_exp * alpha + 1.0f;
+                o4.x = o4.x * alpha + v4.x;
+                o4.y = o4.y * alpha + v4.y;
+                o4.z = o4.z * alpha + v4.z;
+                o4.w = o4.w * alpha + v4.w;
+                max_score = score;
+            } else {
+                float w = expf(score - max_score);
+                sum_exp += w;
+                o4.x += w * v4.x;
+                o4.y += w * v4.y;
+                o4.z += w * v4.z;
+                o4.w += w * v4.w;
+            }
+        }
+        if (sum_exp > 0.0f) {
+            float inv = 1.0f / sum_exp;
+            o4.x *= inv; o4.y *= inv; o4.z *= inv; o4.w *= inv;
+        }
+        reinterpret_cast<float4 *>(oh)[lane] = o4;
+        return;
+    }
+
     for (int64_t d = threadIdx.x; d < head_dim; d += blockDim.x) oh[d] = 0.0f;
     __syncthreads();
 
@@ -1233,7 +1285,8 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
             if (!op->dst || !op->src[0] || !op->src[1] || !op->src[2] || head_dim <= 0 || kv_len <= 0) return -1;
             if (n_head % n_head_kv != 0) return -1;
             dim3 grid((unsigned int)n_head, (unsigned int)M, 1);
-            cuda_attn_paged_kernel<<<grid, 256, 0, s>>>(
+            unsigned int attn_thr = (head_dim == 128) ? 32u : 256u;
+            cuda_attn_paged_kernel<<<grid, attn_thr, 0, s>>>(
                 (float *)op->dst, (const float *)op->src[0], (const float *)op->src[1],
                 (const float *)op->src[2], op->src[3],
                 head_dim, n_head, n_head_kv, M, kv_len, q_pos_offset, scale, op->ip[3]);
