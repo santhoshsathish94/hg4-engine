@@ -84,7 +84,7 @@ $(BUILD_DIR)/v2_hg4_backend_cuda.o: $(V2_DIR)/hg4_backend_cuda.cu $(V2_DIR)/hg4_
 	$(NVCC) -O3 -Xcompiler -fPIC $(CUDA_ARCH) -I$(V2_DIR) -c $< -o $@
 
 $(BUILD_DIR)/libhg4_v2.so: $(V2_OBJS) $(BUILD_DIR)/v2_hg4_backend_cuda.o | $(BUILD_DIR)
-	g++ -shared -fopenmp $(V2_OBJS) $(BUILD_DIR)/v2_hg4_backend_cuda.o -o $@ -L/usr/local/cuda/lib64 -lcudart -lcublas -lm
+	g++ -shared -fopenmp $(V2_OBJS) $(BUILD_DIR)/v2_hg4_backend_cuda.o -o $@ -L/usr/local/cuda/lib64 -lcudart -lm
 
 $(BUILD_DIR)/gate_n1_runner: bench/gate_n1_runner.c $(BUILD_DIR)/libhg4_v2.so | $(BUILD_DIR)
 	$(CC) -std=c11 -O3 -I$(V2_DIR) $< -L$(BUILD_DIR) -lhg4_v2 -Wl,-rpath,'$$ORIGIN' -o $@ -lm

@@ -11,8 +11,9 @@ WORKDIR /src
 COPY Makefile pyproject.toml ./
 COPY csrc ./csrc
 COPY python ./python
+COPY bench ./bench
 
-RUN make cuda
+RUN make cuda v2-cuda
 
 
 FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
