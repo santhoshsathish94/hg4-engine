@@ -323,6 +323,7 @@ typedef struct {
     const uint64_t *q_seq;
     const int32_t  *cell_pos;
     const uint64_t *cell_seq;
+    int32_t         n_cells;
 } hg4_slot_attn_meta_t;
 
 static int cpu_op_attn_paged(const hg4_op_desc_t *op) {
@@ -358,7 +359,9 @@ static int cpu_op_attn_paged(const hg4_op_desc_t *op) {
 
             float max_score = -INFINITY;
             float sum_exp = 0.0f;
-            int32_t t_end = (op->ip[3] == 1) ? ((cur_pos + 1 < kv_len) ? (cur_pos + 1) : kv_len) : kv_len;
+            int32_t t_end = (op->ip[3] == 1)
+                                ? ((cur_pos + 1 < kv_len) ? (cur_pos + 1) : kv_len)
+                                : ((smeta && smeta->n_cells > 0 && smeta->n_cells < kv_len) ? smeta->n_cells : kv_len);
             for (int32_t t = 0; t < t_end; ++t) {
                 if (smeta) {
                     if ((smeta->cell_seq[t] & cur_seq) == 0ULL) continue;

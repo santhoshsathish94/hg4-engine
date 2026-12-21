@@ -805,6 +805,7 @@ typedef struct {
     const uint64_t *q_seq;
     const int32_t  *cell_pos;
     const uint64_t *cell_seq;
+    int32_t         n_cells;
 } hg4_cuda_slot_meta_t;
 
 __global__ void cuda_attn_paged_kernel(float *dst, const float *q, const float *k_cache,
@@ -824,7 +825,9 @@ __global__ void cuda_attn_paged_kernel(float *dst, const float *q, const float *
     const int32_t *q_pos = (dynamic_pos == 2) ? NULL : (const int32_t *)q_meta;
     int32_t cur_pos = smeta ? smeta->q_pos[m] : (q_pos ? q_pos[m] : (q_pos_offset + (int32_t)m));
     uint64_t cur_seq = smeta ? smeta->q_seq[m] : 0ULL;
-    int32_t t_end = (dynamic_pos == 1) ? (cur_pos + 1 < kv_len ? cur_pos + 1 : kv_len) : kv_len;
+    int32_t t_end = (dynamic_pos == 1)
+                        ? (cur_pos + 1 < kv_len ? cur_pos + 1 : kv_len)
+                        : ((smeta && smeta->n_cells > 0 && smeta->n_cells < kv_len) ? smeta->n_cells : kv_len);
 
     for (int64_t d = threadIdx.x; d < head_dim; d += blockDim.x) oh[d] = 0.0f;
     __syncthreads();

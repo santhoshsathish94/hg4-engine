@@ -21,6 +21,7 @@ typedef struct {
     const uint64_t *q_seq;
     const int32_t  *cell_pos;
     const uint64_t *cell_seq;
+    int32_t         n_cells;
 } hg4_graph_slot_meta_t;
 
 struct hg4_gctx {
@@ -75,6 +76,7 @@ static uint32_t bucket_tokens(uint32_t n) {
     if (n <= 8u)  return 8u;
     if (n <= 16u) return 16u;
     if (n <= 32u) return 32u;
+    if (n <= 64u) return 64u;
     return n;
 }
 
@@ -160,14 +162,13 @@ static void *arena_alloc(hg4_gctx *g, int32_t dev, size_t nbytes, int *owned_out
         hg4_dev_arena_t *a = &g_arenas[dev];
         size_t need = a->used + nbytes;
         if (need > a->cap) {
-            size_t new_cap = a->cap ? a->cap : (256u * 1024u * 1024u);
+            size_t new_cap = a->cap ? a->cap : (512u * 1024u * 1024u);
             while (new_cap < need) new_cap *= 2u;
             if (!a->base) {
                 a->base = be->i->alloc_buf(be->ctx, new_cap, 256u, 0);
                 if (!a->base) return NULL;
                 a->cap = new_cap;
             } else {
-                /* Fallback single alloc if arena overflowed */
                 void *p = be->i->alloc_buf(be->ctx, nbytes, 64u, 0);
                 *owned_out = (p != NULL);
                 return p;
@@ -749,11 +750,17 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
             }
             g.cell_idx[i] = found_c;
         }
+        int32_t hi_cell = 0;
+        for (uint32_t c = 0; c < pool->kv_cap; ++c) {
+            if (pool->cell_seq[c] != 0ULL) hi_cell = (int32_t)c + 1;
+        }
+        if (hi_cell <= 0) hi_cell = 1;
         g.use_slot_mask = 1;
         g.slot_meta_host.q_pos    = b->pos;
         g.slot_meta_host.q_seq    = b->seq_mask;
         g.slot_meta_host.cell_pos = pool->cell_pos;
         g.slot_meta_host.cell_seq = pool->cell_seq;
+        g.slot_meta_host.n_cells  = hi_cell;
     }
 
     /* Reset per-device GPU arenas and upload batch tok/pos (+ slot metadata) into persistent device buffers */
@@ -790,15 +797,17 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
                     g_arenas[d].d_cell_seq = be->i->alloc_buf(be->ctx, (size_t)pool->kv_cap * sizeof(uint64_t), 64u, 0);
                     g_arenas[d].kv_meta_cap = pool->kv_cap;
                 }
+                size_t nc = (size_t)g.slot_meta_host.n_cells;
                 be->i->copy_async(be->ctx, g_arenas[d].d_cells, g.cell_idx, (size_t)b->n * sizeof(int32_t), HG4_CPY_H2D, 0);
                 be->i->copy_async(be->ctx, g_arenas[d].d_seq, b->seq_mask, (size_t)b->n * sizeof(uint64_t), HG4_CPY_H2D, 0);
-                be->i->copy_async(be->ctx, g_arenas[d].d_cell_pos, pool->cell_pos, (size_t)pool->kv_cap * sizeof(int32_t), HG4_CPY_H2D, 0);
-                be->i->copy_async(be->ctx, g_arenas[d].d_cell_seq, pool->cell_seq, (size_t)pool->kv_cap * sizeof(uint64_t), HG4_CPY_H2D, 0);
+                be->i->copy_async(be->ctx, g_arenas[d].d_cell_pos, pool->cell_pos, nc * sizeof(int32_t), HG4_CPY_H2D, 0);
+                be->i->copy_async(be->ctx, g_arenas[d].d_cell_seq, pool->cell_seq, nc * sizeof(uint64_t), HG4_CPY_H2D, 0);
                 hg4_graph_slot_meta_t dmeta = {
                     (const int32_t *)g_arenas[d].d_pos,
                     (const uint64_t *)g_arenas[d].d_seq,
                     (const int32_t *)g_arenas[d].d_cell_pos,
                     (const uint64_t *)g_arenas[d].d_cell_seq,
+                    g.slot_meta_host.n_cells,
                 };
                 be->i->copy_async(be->ctx, g_arenas[d].d_smeta, &dmeta, sizeof(dmeta), HG4_CPY_H2D, 0);
             }
@@ -867,7 +876,7 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
 
     int rc = 0;
     uint64_t gkey = hash_graph_key(g.n_tok_bucket, g.ops, g.n_ops);
-    if (pool->n_be == 1 && b->n <= 32u && pool->backends[0].i && pool->backends[0].i->graph_exec) {
+    if (pool->n_be == 1 && b->n <= 64u && pool->backends[0].i && pool->backends[0].i->graph_exec) {
         rc = pool->backends[0].i->graph_exec(pool->backends[0].ctx, gkey, g.ops, g.n_ops, 0);
     } else {
         for (int i = 0; i < g.n_ops; ++i) {
@@ -896,18 +905,33 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
         hg4_gval_t *xv = (hg4_gval_t *)x;
         size_t vocab = (size_t)(xv->ne[0] > 0 ? xv->ne[0] : 1);
         const hg4_backend_t *be = (xv->dev >= 0 && xv->dev < pool->n_be) ? &pool->backends[xv->dev] : NULL;
-        size_t out_row = 0;
-        for (uint32_t ti = 0; ti < b->n; ++ti) {
-            int want = b->out ? (b->out[ti] != 0) : (ti == b->n - 1u);
-            if (!want) continue;
-            const float *src_row = (const float *)xv->ptr + (size_t)ti * vocab;
-            float       *dst_row = logits_out + out_row * vocab;
-            if (is_gpu_backend(be)) {
-                be->i->copy_async(be->ctx, dst_row, src_row, vocab * sizeof(float), HG4_CPY_D2H, 0);
-            } else if (xv->ptr) {
-                memcpy(dst_row, src_row, vocab * sizeof(float));
+        int all_out = (b->out != NULL);
+        if (all_out) {
+            for (uint32_t ti = 0; ti < b->n; ++ti) {
+                if (!b->out[ti]) { all_out = 0; break; }
             }
-            out_row++;
+        }
+        if (all_out) {
+            size_t tot_bytes = (size_t)b->n * vocab * sizeof(float);
+            if (is_gpu_backend(be)) {
+                be->i->copy_async(be->ctx, logits_out, xv->ptr, tot_bytes, HG4_CPY_D2H, 0);
+            } else if (xv->ptr) {
+                memcpy(logits_out, xv->ptr, tot_bytes);
+            }
+        } else {
+            size_t out_row = 0;
+            for (uint32_t ti = 0; ti < b->n; ++ti) {
+                int want = b->out ? (b->out[ti] != 0) : (ti == b->n - 1u);
+                if (!want) continue;
+                const float *src_row = (const float *)xv->ptr + (size_t)ti * vocab;
+                float       *dst_row = logits_out + out_row * vocab;
+                if (is_gpu_backend(be)) {
+                    be->i->copy_async(be->ctx, dst_row, src_row, vocab * sizeof(float), HG4_CPY_D2H, 0);
+                } else if (xv->ptr) {
+                    memcpy(dst_row, src_row, vocab * sizeof(float));
+                }
+                out_row++;
+            }
         }
         if (is_gpu_backend(be) && be->i->synchronize) be->i->synchronize(be->ctx, 0);
     }
