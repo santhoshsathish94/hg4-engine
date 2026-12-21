@@ -44,7 +44,8 @@ int main(int argc, char **argv) {
     int32_t  *pos    = (int32_t *)malloc((size_t)B * sizeof(int32_t));
     uint64_t *mask   = (uint64_t *)malloc((size_t)B * sizeof(uint64_t));
     uint8_t  *out    = (uint8_t *)malloc((size_t)B);
-    float    *logits = (float *)malloc((size_t)B * (size_t)vocab * sizeof(float));
+    int32_t  *argmax = (int32_t *)malloc((size_t)B * sizeof(int32_t));
+    (void)vocab;
 
     for (int i = 0; i < B; ++i) {
         toks[i] = 791 + i;
@@ -56,20 +57,20 @@ int main(int argc, char **argv) {
 
     /* 3 warmup steps (one-time H2D weight residency + CUDA Graph capture) */
     for (int w = 0; w < 3; ++w) {
-        if (hg4_forward(&m, &pool, &b, logits) != 0) { fprintf(stderr, "warmup fail\n"); return 5; }
+        if (hg4_forward_argmax(&m, &pool, &b, argmax) != 0) { fprintf(stderr, "warmup fail\n"); return 5; }
     }
 
     double t0 = now_s();
     for (int s = 0; s < steps; ++s) {
         for (int i = 0; i < B; ++i) pos[i] = (s + i) % 1024;
-        if (hg4_forward(&m, &pool, &b, logits) != 0) { fprintf(stderr, "step fail\n"); return 6; }
+        if (hg4_forward_argmax(&m, &pool, &b, argmax) != 0) { fprintf(stderr, "step fail\n"); return 6; }
     }
     double dt = now_s() - t0;
     double agg_tps = (double)(B * steps) / dt;
     printf("B=%2d | step_ms=%6.2f | aggregate=%7.1f tok/s | per_slot=%5.1f tok/s\n",
            B, (dt / steps) * 1000.0, agg_tps, agg_tps / B);
 
-    free(logits); free(toks); free(pos); free(mask); free(out);
+    free(argmax); free(toks); free(pos); free(mask); free(out);
     hg4_pool_free(&pool);
     hg4_backend_free(&be);
     hg4_model_close(&m);

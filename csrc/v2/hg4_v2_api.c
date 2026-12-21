@@ -88,28 +88,13 @@ int hg4_v2_forward_argmax(hg4_v2_session_t *s, const int32_t *tok, const int32_t
                           const uint64_t *seq_mask, const uint8_t *out_flags,
                           uint32_t n, int32_t *argmax_out) {
     if (!s || !tok || !pos || !argmax_out || n == 0 || s->vocab_size <= 0) return -1;
-    uint32_t n_out = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (out_flags ? (out_flags[i] != 0) : (i == n - 1u)) n_out++;
-    }
-    if (n_out == 0) return 0;
-    float *logits = (float *)malloc((size_t)n_out * (size_t)s->vocab_size * sizeof(float));
-    if (!logits) return -1;
-    int rc = hg4_v2_forward(s, tok, pos, seq_mask, out_flags, n, logits);
-    if (rc == 0) {
-        int V = s->vocab_size;
-        for (uint32_t r = 0; r < n_out; ++r) {
-            const float *row = logits + (size_t)r * (size_t)V;
-            int best = 0;
-            float bv = row[0];
-            for (int i = 1; i < V; ++i) {
-                if (row[i] > bv) { bv = row[i]; best = i; }
-            }
-            argmax_out[r] = best;
-        }
-    }
-    free(logits);
-    return rc;
+    hg4_batch_t b;
+    b.tok      = (int32_t *)tok;
+    b.pos      = (int32_t *)pos;
+    b.seq_mask = (uint64_t *)seq_mask;
+    b.out      = (uint8_t *)out_flags;
+    b.n        = n;
+    return hg4_forward_argmax(&s->model, &s->pool, &b, argmax_out);
 }
 
 void hg4_v2_seq_cp(hg4_v2_session_t *s, int src, int dst, int32_t p0, int32_t p1) {

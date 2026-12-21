@@ -27,5 +27,6 @@ void *hg4_g_mamba2(hg4_gctx *g, void *x, int il);
 int               hg4_register_arch(const hg4_arch_t *a);
 const hg4_arch_t *hg4_find_arch(const char *arch);
 int               hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t *b, float *logits_out);
+int               hg4_forward_argmax(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t *b, int32_t *argmax_out);
 
 #endif

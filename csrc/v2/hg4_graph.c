@@ -651,7 +651,8 @@ static uint64_t hash_graph_key(uint32_t n_tok_bucket, const hg4_op_desc_t *ops, 
     return h;
 }
 
-int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t *b, float *logits_out) {
+static int hg4_forward_impl(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t *b,
+                            float *logits_out, int32_t *argmax_out) {
     if (!m || !pool || !b || pool->n_be <= 0 || !pool->backends) return -1;
 
     const hg4_arch_t *arch = hg4_find_arch(m->arch);
@@ -876,9 +877,25 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
     if (out_w) {
         x = hg4_g_linear(&g, x, out_w, NULL);
         if (!x) {
-            free(g.ops); free(g.vals); free(g.layer_dev);
+            free(g.cell_idx); free(g.ops); free(g.vals); free(g.layer_dev);
             return -1;
         }
+    }
+
+    hg4_gval_t *arg_val = NULL;
+    if (argmax_out && x && b->n > 0) {
+        hg4_gval_t *xv = (hg4_gval_t *)x;
+        arg_val = alloc_val(&g, xv->dev, (int64_t)b->n, 1, 1, 1, HG4_DTYPE_RAW0_F32);
+        hg4_op_desc_t *aop = arg_val ? push_op(&g, HG4_OP_COPY, xv->dev) : NULL;
+        if (!aop) {
+            free(g.cell_idx); free(g.ops); free(g.vals); free(g.layer_dev);
+            return -1;
+        }
+        aop->dst    = arg_val->ptr;
+        aop->src[0] = xv->ptr;
+        aop->ne[0]  = xv->ne[0] > 0 ? xv->ne[0] : 1;
+        aop->ne[1]  = (int64_t)b->n;
+        aop->ip[3]  = 2; /* GPU/CPU row argmax inside captured graph */
     }
 
     int rc = 0;
@@ -908,6 +925,24 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
         }
     }
 
+    if (rc == 0 && argmax_out && arg_val && b->n > 0) {
+        const hg4_backend_t *be = (arg_val->dev >= 0 && arg_val->dev < pool->n_be) ? &pool->backends[arg_val->dev] : NULL;
+        int32_t *all_arg = (int32_t *)malloc((size_t)b->n * sizeof(int32_t));
+        if (all_arg) {
+            if (is_gpu_backend(be)) {
+                be->i->copy_async(be->ctx, all_arg, arg_val->ptr, (size_t)b->n * sizeof(int32_t), HG4_CPY_D2H, 0);
+                if (be->i->synchronize) be->i->synchronize(be->ctx, 0);
+            } else {
+                memcpy(all_arg, arg_val->ptr, (size_t)b->n * sizeof(int32_t));
+            }
+            size_t out_row = 0;
+            for (uint32_t ti = 0; ti < b->n; ++ti) {
+                int want = b->out ? (b->out[ti] != 0) : (ti == b->n - 1u);
+                if (want) argmax_out[out_row++] = all_arg[ti];
+            }
+            free(all_arg);
+        }
+    }
     if (rc == 0 && logits_out && x && b->n > 0) {
         hg4_gval_t *xv = (hg4_gval_t *)x;
         size_t vocab = (size_t)(xv->ne[0] > 0 ? xv->ne[0] : 1);
@@ -954,4 +989,12 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
     free(g.vals);
     free(g.layer_dev);
     return rc;
+}
+
+int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t *b, float *logits_out) {
+    return hg4_forward_impl(m, pool, b, logits_out, NULL);
+}
+
+int hg4_forward_argmax(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t *b, int32_t *argmax_out) {
+    return hg4_forward_impl(m, pool, b, NULL, argmax_out);
 }

@@ -893,6 +893,34 @@ __global__ void cuda_swiglu_kernel(float *dst, const float *gate, const float *u
     dst[idx] = (g / (1.0f + expf(-g))) * u;
 }
 
+__global__ void cuda_argmax_rows_kernel(const float * __restrict__ logits, int32_t * __restrict__ out_idx,
+                                        int64_t V, int64_t M) {
+    int64_t m = blockIdx.x;
+    if (m >= M) return;
+    const float *row = logits + m * V;
+    int tid = threadIdx.x;
+
+    float best_v = -1e30f;
+    int32_t best_i = 0;
+    for (int64_t i = tid; i < V; i += blockDim.x) {
+        float v = row[i];
+        if (v > best_v) { best_v = v; best_i = (int32_t)i; }
+    }
+    __shared__ float   s_val[256];
+    __shared__ int32_t s_idx[256];
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+    for (unsigned int st = blockDim.x >> 1; st > 0; st >>= 1) {
+        if (tid < (int)st && s_val[tid + st] > s_val[tid]) {
+            s_val[tid] = s_val[tid + st];
+            s_idx[tid] = s_idx[tid + st];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) out_idx[m] = s_idx[0];
+}
+
 __global__ void cuda_add_kernel(float *dst, const float *a, const float *b, int64_t n) {
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) dst[idx] = a[idx] + b[idx];
@@ -1271,6 +1299,14 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
         }
         case HG4_OP_COPY: {
             if (!op->dst || !op->src[0]) return -1;
+            if (op->ip[3] == 2) {
+                /* GPU-side row argmax: src[0]=logits [M, V], dst=int32[M], ne[0]=V, ne[1]=M */
+                int64_t V = op->ne[0];
+                int64_t M = op->ne[1] > 0 ? op->ne[1] : 1;
+                cuda_argmax_rows_kernel<<<(unsigned int)M, 256, 0, s>>>(
+                    (const float *)op->src[0], (int32_t *)op->dst, V, M);
+                break;
+            }
             if (op->ip[3] == 1 && op->src[1]) {
                 int64_t kv_dim = op->ne[0];
                 int64_t M = op->ne[1] > 0 ? op->ne[1] : 1;

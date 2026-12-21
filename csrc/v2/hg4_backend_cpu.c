@@ -443,6 +443,20 @@ static int cpu_op_copy(const hg4_op_desc_t *op) {
     void *dst = op->dst;
     const void *src = op->src[0];
     if (!dst || !src) return -1;
+    if (op->ip[3] == 2) {
+        const float *logits = (const float *)src;
+        int32_t *out_idx = (int32_t *)dst;
+        int64_t V = op->ne[0];
+        int64_t M = op->ne[1] > 0 ? op->ne[1] : 1;
+        for (int64_t m = 0; m < M; ++m) {
+            const float *row = logits + m * V;
+            int32_t best = 0;
+            float bv = row[0];
+            for (int64_t i = 1; i < V; ++i) if (row[i] > bv) { bv = row[i]; best = (int32_t)i; }
+            out_idx[m] = best;
+        }
+        return 0;
+    }
     if (op->ip[3] == 1 && op->src[1]) {
         float *cache = (float *)dst;
         const float *in = (const float *)src;
