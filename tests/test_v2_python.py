@@ -152,3 +152,31 @@ def test_v2_openai_http_and_sse_server(tmp_path: Path) -> None:
         assert all(o["meta"]["worker_id"] in (0, 1) for o in outs)
     finally:
         multi_engine.close()
+
+    # Verify full config-driven deployment (model + hardware + runtime + server from JSON)
+    cfg_file = tmp_path / "deploy.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "model_config": {"model": str(hg4_path), "v2": True, "eos_token_ids": []},
+                "hardware": {"backend": "cpu", "gpus": "none", "workers": 2},
+                "runtime": {"slots": 4, "kv_cap": 128, "prefix_cache": True, "default_max_tokens": 3},
+                "server": {"host": "127.0.0.1", "port": 0, "queue_size": 64},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_cfg = HG4ServerConfig.from_json(cfg_file)
+    assert loaded_cfg.backend == "cpu"
+    assert loaded_cfg.workers == 2
+    assert loaded_cfg.kv_cap == 128
+    assert loaded_cfg.default_max_tokens == 3
+    cfg_engine = load_engine(loaded_cfg)
+    try:
+        done = {}
+        for ev in cfg_engine.complete_iter([{"role": "user", "content": "cfg"}], max_tokens=loaded_cfg.default_max_tokens):
+            if ev.get("event") == "done":
+                done = ev
+        assert done["meta"]["completion_tokens"] == 3
+    finally:
+        cfg_engine.close()

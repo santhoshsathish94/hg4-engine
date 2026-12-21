@@ -45,6 +45,7 @@ class HG4ServerConfig:
     port: int = 8080
     slots: int = 32
     prefix_cache: bool = True
+    backend: str = "auto"  # auto | cpu | cuda | hip | metal | vulkan
     gpus: str = "auto"
     cors_origin: str | None = None
     mtp: bool = True
@@ -55,6 +56,29 @@ class HG4ServerConfig:
     kv_cap: int = 8192
     default_max_tokens: int = 0  # 0 = generate naturally to EOS (bounded only by kv_cap)
     queue_size: int = 256
+    tokenizer: str | None = None
+    eos_token_ids: list[int] | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "HG4ServerConfig":
+        """Load from either flat JSON or grouped {model, hardware, runtime, server, memory} config."""
+        flat: dict[str, Any] = {}
+        for section in ("model_config", "hardware", "runtime", "server", "memory"):
+            sub = raw.get(section)
+            if isinstance(sub, dict):
+                flat.update(sub)
+        for k, v in raw.items():
+            if k not in ("model_config", "hardware", "runtime", "server", "memory"):
+                flat[k] = v
+        valid = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
+        filtered = {k: v for k, v in flat.items() if k in valid and v is not None}
+        if "model" not in filtered or not filtered["model"]:
+            raise ValueError("Server config must specify `model`")
+        return cls(**filtered)
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> "HG4ServerConfig":
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
 def _inject_tools_into_messages(
@@ -464,6 +488,7 @@ class _V2IndependentWorker:
         kv_cap: int,
         prefix_cache: bool,
         tok: Any,
+        eos_ids: set[int] | None = None,
     ) -> None:
         self.worker_id = worker_id
         self.work_q = work_q
@@ -479,7 +504,7 @@ class _V2IndependentWorker:
         self.session = HG4V2Session(
             hg4_file, backend=backend, devs=[dev], kv_cap=kv_cap, n_slots=self.slots
         )
-        self._eos_ids = {128001, 128009, 2} if self.session.vocab_size > 256 else set()
+        self._eos_ids = set(eos_ids) if eos_ids is not None else set()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -651,6 +676,8 @@ class HG4V2EngineAdapter:
         devs: list[int] | None = None,
         kv_cap: int = 2048,
         workers: int | None = None,
+        tokenizer_path: str | Path | None = None,
+        eos_token_ids: list[int] | None = None,
     ) -> None:
         self.model_id = model_id
         self.slots = max(2, min(int(slots), 63))
@@ -658,7 +685,7 @@ class HG4V2EngineAdapter:
         self.gpu_resident = backend != "cpu"
         self._work_q: "queue.Queue[_V2WorkItem | None]" = queue.Queue()
         self._tok = None
-        tok_json = hg4_file.parent / "tokenizer.json"
+        tok_json = Path(tokenizer_path) if tokenizer_path else (hg4_file.parent / "tokenizer.json")
         if tok_json.is_file():
             try:
                 from tokenizers import Tokenizer
@@ -666,6 +693,20 @@ class HG4V2EngineAdapter:
                 self._tok = Tokenizer.from_file(str(tok_json))
             except Exception:
                 self._tok = None
+
+        resolved_eos: set[int] = set(eos_token_ids) if eos_token_ids else set()
+        if not resolved_eos:
+            cfg_json = hg4_file.parent / "config.json"
+            if cfg_json.is_file():
+                try:
+                    mc = json.loads(cfg_json.read_text(encoding="utf-8"))
+                    raw_eos = mc.get("eos_token_id")
+                    if isinstance(raw_eos, int):
+                        resolved_eos.add(raw_eos)
+                    elif isinstance(raw_eos, list):
+                        resolved_eos.update(int(x) for x in raw_eos if isinstance(x, int))
+                except Exception:
+                    pass
 
         dev_list = devs if devs else [0]
         n_workers = workers if (workers and workers > 0) else len(dev_list)
@@ -680,6 +721,7 @@ class HG4V2EngineAdapter:
                 kv_cap=kv_cap,
                 prefix_cache=prefix_cache,
                 tok=self._tok,
+                eos_ids=resolved_eos,
             )
             for i in range(n_workers)
         ]
@@ -1010,7 +1052,10 @@ def load_engine(cfg: HG4ServerConfig) -> InferenceEngine:
 
     model_path = Path(cfg.model)
     if cfg.v2 or (model_path.is_file() and model_path.suffix == ".hg4"):
-        be_kind = "cpu" if cfg.gpus == "none" else "cuda"
+        if cfg.backend and cfg.backend != "auto":
+            be_kind = cfg.backend
+        else:
+            be_kind = "cpu" if cfg.gpus == "none" else "cuda"
         devs = [0]
         if cfg.gpus and cfg.gpus not in ("auto", "none"):
             devs = [int(x.strip()) for x in cfg.gpus.split(",") if x.strip()]
@@ -1023,6 +1068,8 @@ def load_engine(cfg: HG4ServerConfig) -> InferenceEngine:
             devs=devs,
             kv_cap=cfg.kv_cap,
             workers=cfg.workers,
+            tokenizer_path=cfg.tokenizer,
+            eos_token_ids=cfg.eos_token_ids,
         )
     else:
         if not model_path.is_dir():

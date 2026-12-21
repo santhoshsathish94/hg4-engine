@@ -1,0 +1,28 @@
+{
+  "model_config": {
+    "model": "/workspace/llama31_8b_v2.hg4",
+    "tokenizer": "/workspace/llama31_8b_hg4/tokenizer.json",
+    "eos_token_ids": [128001, 128009],
+    "v2": true
+  },
+  "hardware": {
+    "backend": "cuda",
+    "gpus": "0,1",
+    "workers": 2
+  },
+  "runtime": {
+    "slots": 32,
+    "kv_cap": 16384,
+    "prefix_cache": true,
+    "default_max_tokens": 0
+  },
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8080,
+    "queue_size": 256
+  },
+  "memory": {
+    "memory_dsn": null,
+    "memory_db": null
+  }
+}
