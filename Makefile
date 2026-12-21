@@ -83,7 +83,10 @@ $(BUILD_DIR)/v2_hg4_v2_api.o: $(V2_DIR)/hg4_v2_api.c $(V2_DIR)/hg4_graph.h | $(B
 $(BUILD_DIR)/libhg4_v2_cpu.so: $(V2_OBJS) | $(BUILD_DIR)
 	$(CC) -shared -fopenmp $(V2_OBJS) -o $@ -lm
 
-v2: $(BUILD_DIR)/libhg4_v2_cpu.so
+$(BUILD_DIR)/hg4-server-cpu: $(V2_DIR)/hg4_server.c $(BUILD_DIR)/libhg4_v2_cpu.so | $(BUILD_DIR)
+	$(CC) -std=c11 -O3 -Wall -Wextra -Werror -I$(V2_DIR) $< -L$(BUILD_DIR) -lhg4_v2_cpu -Wl,-rpath,'$$ORIGIN' -o $@ -lpthread -lm
+
+v2: $(BUILD_DIR)/libhg4_v2_cpu.so $(BUILD_DIR)/hg4-server-cpu
 
 $(BUILD_DIR)/v2_hg4_backend_cuda.o: $(V2_DIR)/hg4_backend_cuda.cu $(V2_DIR)/hg4_backend.h | $(BUILD_DIR)
 	$(NVCC) -O3 -Xcompiler -fPIC $(CUDA_ARCH) -I$(V2_DIR) -c $< -o $@
@@ -91,13 +94,16 @@ $(BUILD_DIR)/v2_hg4_backend_cuda.o: $(V2_DIR)/hg4_backend_cuda.cu $(V2_DIR)/hg4_
 $(BUILD_DIR)/libhg4_v2.so: $(V2_OBJS) $(BUILD_DIR)/v2_hg4_backend_cuda.o | $(BUILD_DIR)
 	g++ -shared -fopenmp $(V2_OBJS) $(BUILD_DIR)/v2_hg4_backend_cuda.o -o $@ -L/usr/local/cuda/lib64 -lcudart -lm
 
+$(BUILD_DIR)/hg4-server: $(V2_DIR)/hg4_server.c $(BUILD_DIR)/libhg4_v2.so | $(BUILD_DIR)
+	$(CC) -std=c11 -O3 -Wall -Wextra -Werror -I$(V2_DIR) $< -L$(BUILD_DIR) -lhg4_v2 -Wl,-rpath,'$$ORIGIN' -o $@ -lpthread -lm
+
 $(BUILD_DIR)/gate_n1_runner: bench/gate_n1_runner.c $(BUILD_DIR)/libhg4_v2.so | $(BUILD_DIR)
 	$(CC) -std=c11 -O3 -I$(V2_DIR) $< -L$(BUILD_DIR) -lhg4_v2 -Wl,-rpath,'$$ORIGIN' -o $@ -lm
 
 $(BUILD_DIR)/bench_club_dense: bench/bench_club_dense.c $(BUILD_DIR)/libhg4_v2.so | $(BUILD_DIR)
 	$(CC) -std=c11 -O3 -I$(V2_DIR) $< -L$(BUILD_DIR) -lhg4_v2 -Wl,-rpath,'$$ORIGIN' -o $@ -lm
 
-v2-cuda: $(BUILD_DIR)/libhg4_v2.so $(BUILD_DIR)/gate_n1_runner $(BUILD_DIR)/bench_club_dense
+v2-cuda: $(BUILD_DIR)/libhg4_v2.so $(BUILD_DIR)/hg4-server $(BUILD_DIR)/gate_n1_runner $(BUILD_DIR)/bench_club_dense
 
 test-v2: | $(BUILD_DIR)
 	PYTHONPATH=python $(PYTHON) -m hg4.pack_hg4f --tiny-e2e --dst $(BUILD_DIR)/full_tiny.hg4
