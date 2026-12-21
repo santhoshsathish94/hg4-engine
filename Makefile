@@ -24,12 +24,14 @@ V2_SRCS  := $(V2_DIR)/hg4_format.c \
             $(V2_DIR)/hg4_pool.c \
             $(V2_DIR)/hg4_graph.c \
             $(V2_DIR)/arch/llama.c \
+            $(V2_DIR)/arch/qwen4.c \
             $(V2_DIR)/hg4_v2_api.c
 V2_OBJS  := $(BUILD_DIR)/v2_hg4_format.o \
             $(BUILD_DIR)/v2_hg4_backend_cpu.o \
             $(BUILD_DIR)/v2_hg4_pool.o \
             $(BUILD_DIR)/v2_hg4_graph.o \
             $(BUILD_DIR)/v2_arch_llama.o \
+            $(BUILD_DIR)/v2_arch_qwen4.o \
             $(BUILD_DIR)/v2_hg4_v2_api.o
 
 PYTHON   ?= python3
@@ -72,6 +74,9 @@ $(BUILD_DIR)/v2_hg4_graph.o: $(V2_DIR)/hg4_graph.c $(V2_DIR)/hg4_graph.h | $(BUI
 $(BUILD_DIR)/v2_arch_llama.o: $(V2_DIR)/arch/llama.c $(V2_DIR)/hg4_graph.h | $(BUILD_DIR)
 	$(CC) $(V2_CFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/v2_arch_qwen4.o: $(V2_DIR)/arch/qwen4.c $(V2_DIR)/hg4_graph.h | $(BUILD_DIR)
+	$(CC) $(V2_CFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/v2_hg4_v2_api.o: $(V2_DIR)/hg4_v2_api.c $(V2_DIR)/hg4_graph.h | $(BUILD_DIR)
 	$(CC) $(V2_CFLAGS) -c $< -o $@
 
@@ -96,14 +101,17 @@ v2-cuda: $(BUILD_DIR)/libhg4_v2.so $(BUILD_DIR)/gate_n1_runner $(BUILD_DIR)/benc
 
 test-v2: | $(BUILD_DIR)
 	PYTHONPATH=python $(PYTHON) -m hg4.pack_hg4f --tiny-e2e --dst $(BUILD_DIR)/full_tiny.hg4
+	PYTHONPATH=python $(PYTHON) -m hg4.pack_hg4f --tiny-qwen4 --dst $(BUILD_DIR)/tiny_qwen4.hg4
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -I$(V2_DIR) tests/v2/test_format.c $(V2_DIR)/hg4_format.c -o $(BUILD_DIR)/test_format -lm
 	$(CC) -std=c11 -O2 -fopenmp -Wall -Wextra -Werror -I$(V2_DIR) tests/v2/test_backend.c $(V2_DIR)/hg4_backend_cpu.c -o $(BUILD_DIR)/test_backend -lm
 	$(CC) -std=c11 -O2 -fopenmp -Wall -Wextra -Werror -I$(V2_DIR) tests/v2/test_pool_and_graph.c $(V2_DIR)/hg4_pool.c $(V2_DIR)/hg4_graph.c $(V2_DIR)/arch/llama.c -o $(BUILD_DIR)/test_pool_and_graph -lm
 	$(CC) -std=c11 -g -O1 -fsanitize=address -fopenmp -Wall -Wextra -Werror -I$(V2_DIR) tests/v2/test_v2_e2e.c $(V2_SRCS) -o $(BUILD_DIR)/test_v2_e2e_asan -lm
+	$(CC) -std=c11 -g -O1 -fsanitize=address -fopenmp -Wall -Wextra -Werror -I$(V2_DIR) tests/v2/test_v2_qwen4.c $(V2_SRCS) -o $(BUILD_DIR)/test_v2_qwen4_asan -lm
 	./$(BUILD_DIR)/test_format
 	./$(BUILD_DIR)/test_backend
 	./$(BUILD_DIR)/test_pool_and_graph
 	./$(BUILD_DIR)/test_v2_e2e_asan
+	./$(BUILD_DIR)/test_v2_qwen4_asan
 
 test: cpu test-v2
 	pytest tests/test_hg4_cli.py tests/test_memory_addon.py -v

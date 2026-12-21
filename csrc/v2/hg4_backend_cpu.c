@@ -129,6 +129,10 @@ static bool cpu_supports_op(void *ctx, const hg4_op_desc_t *op) {
         case HG4_OP_ATTN_PAGED:
         case HG4_OP_SWIGLU:
         case HG4_OP_ADD:
+        case HG4_OP_MOE_ROUTE:
+        case HG4_OP_MOE_FFN:
+        case HG4_OP_CONV1D_CAUSAL:
+        case HG4_OP_GDN_STEP:
         case HG4_OP_GET_ROWS:
         case HG4_OP_COPY:
             return true;
@@ -463,22 +467,183 @@ static int cpu_op_copy(const hg4_op_desc_t *op) {
     return 0;
 }
 
+static int cpu_op_moe_route(const hg4_op_desc_t *op) {
+    float *dst = (float *)op->dst;
+    const float *logits = (const float *)op->src[0];
+    int64_t top_k = op->ip[2] > 0 ? op->ip[2] : (op->ne[0] > 0 ? op->ne[0] : 1);
+    int64_t M     = op->ne[1] > 0 ? op->ne[1] : 1;
+    int64_t n_exp = op->ip[1] > 0 ? op->ip[1] : top_k;
+    if (!dst || !logits || top_k <= 0 || n_exp <= 0) return -1;
+    if (top_k > n_exp) top_k = n_exp;
+
+    for (int64_t m = 0; m < M; ++m) {
+        const float *row = logits + m * n_exp;
+        int32_t *out_idx = (int32_t *)(dst + m * (2 * top_k));
+        float   *out_w   = dst + m * (2 * top_k) + top_k;
+
+        float maxv = row[0];
+        for (int64_t e = 1; e < n_exp; ++e) if (row[e] > maxv) maxv = row[e];
+
+        float sum_all = 0.0f;
+        for (int64_t e = 0; e < n_exp; ++e) sum_all += expf(row[e] - maxv);
+        float inv_all = sum_all > 0.0f ? (1.0f / sum_all) : (1.0f / (float)n_exp);
+
+        /* Pick top_k experts */
+        for (int64_t k = 0; k < top_k; ++k) {
+            int64_t best_e = -1;
+            float best_v = -INFINITY;
+            for (int64_t e = 0; e < n_exp; ++e) {
+                int used = 0;
+                for (int64_t prev = 0; prev < k; ++prev) {
+                    if (out_idx[prev] == (int32_t)e) { used = 1; break; }
+                }
+                if (!used && row[e] > best_v) { best_v = row[e]; best_e = e; }
+            }
+            out_idx[k] = (int32_t)(best_e >= 0 ? best_e : 0);
+            out_w[k]   = expf(best_v - maxv) * inv_all;
+        }
+        float wsum = 0.0f;
+        for (int64_t k = 0; k < top_k; ++k) wsum += out_w[k];
+        if (wsum > 0.0f) {
+            for (int64_t k = 0; k < top_k; ++k) out_w[k] /= wsum;
+        }
+    }
+    return 0;
+}
+
+static int cpu_op_moe_ffn(const hg4_op_desc_t *op) {
+    float *dst = (float *)op->dst;
+    const float *x = (const float *)op->src[0];
+    const float *route = (const float *)op->src[1];
+    const float *w_up = (const float *)op->src[2];
+    const float *w_dn = (const float *)op->src[3];
+    int64_t D     = op->ne[0];
+    int64_t M     = op->ne[1] > 0 ? op->ne[1] : 1;
+    int64_t n_exp = op->ip[1] > 0 ? op->ip[1] : 1;
+    int64_t top_k = op->ip[2] > 0 ? op->ip[2] : 1;
+    int64_t F     = op->ip[3] > 0 ? op->ip[3] : D;
+    if (!dst || !x || !route || D <= 0) return -1;
+
+    if (!w_up || !w_dn) {
+        memcpy(dst, x, (size_t)(M * D) * sizeof(float));
+        return 0;
+    }
+
+    for (int64_t m = 0; m < M; ++m) {
+        const float *xr = x + m * D;
+        float *yr = dst + m * D;
+        for (int64_t d = 0; d < D; ++d) yr[d] = 0.0f;
+
+        const int32_t *idx = (const int32_t *)(route + m * (2 * top_k));
+        const float   *wt  = route + m * (2 * top_k) + top_k;
+
+        for (int64_t k = 0; k < top_k; ++k) {
+            int64_t e = idx[k];
+            if (e < 0 || e >= n_exp) continue;
+            float we = wt[k];
+            const float *eg = w_up + (size_t)e * (size_t)(2 * F * D);
+            const float *eu = eg + (size_t)(F * D);
+            const float *ed = w_dn + (size_t)e * (size_t)(D * F);
+
+            float *h = (float *)malloc((size_t)F * sizeof(float));
+            if (!h) return -1;
+            for (int64_t f = 0; f < F; ++f) {
+                float gv = 0.0f, uv = 0.0f;
+                const float *egr = eg + (size_t)f * (size_t)D;
+                const float *eur = eu + (size_t)f * (size_t)D;
+                for (int64_t d = 0; d < D; ++d) {
+                    gv += xr[d] * egr[d];
+                    uv += xr[d] * eur[d];
+                }
+                h[f] = (gv / (1.0f + expf(-gv))) * uv;
+            }
+            for (int64_t d = 0; d < D; ++d) {
+                float acc = 0.0f;
+                const float *edr = ed + (size_t)d * (size_t)F;
+                for (int64_t f = 0; f < F; ++f) acc += h[f] * edr[f];
+                yr[d] += we * acc;
+            }
+            free(h);
+        }
+    }
+    return 0;
+}
+
+static int cpu_op_conv1d_causal(const hg4_op_desc_t *op) {
+    float *dst = (float *)op->dst;
+    const float *x = (const float *)op->src[0];
+    const float *w = (const float *)op->src[1];
+    float *state = (float *)(uintptr_t)op->src[2];
+    int64_t D = op->ne[0];
+    int64_t M = op->ne[1] > 0 ? op->ne[1] : 1;
+    int64_t K = op->ip[1] > 0 ? op->ip[1] : 4;
+    if (!dst || !x || D <= 0) return -1;
+
+    for (int64_t m = 0; m < M; ++m) {
+        const float *xr = x + m * D;
+        float *yr = dst + m * D;
+        for (int64_t d = 0; d < D; ++d) {
+            float acc = 0.0f;
+            if (state) {
+                float *sd = state + d * K;
+                for (int64_t k = 0; k < K - 1; ++k) sd[k] = sd[k + 1];
+                sd[K - 1] = xr[d];
+                for (int64_t k = 0; k < K; ++k) {
+                    float wk = w ? w[d * K + k] : (k == K - 1 ? 1.0f : 0.0f);
+                    acc += sd[k] * wk;
+                }
+            } else {
+                acc = xr[d] * (w ? w[d * K + (K - 1)] : 1.0f);
+            }
+            yr[d] = acc / (1.0f + expf(-acc)); /* SiLU */
+        }
+    }
+    return 0;
+}
+
+static int cpu_op_gdn_step(const hg4_op_desc_t *op) {
+    float *dst = (float *)op->dst;
+    const float *x = (const float *)op->src[0];
+    const float *decay_w = (const float *)op->src[1];
+    float *state = (float *)(uintptr_t)op->src[2];
+    int64_t D = op->ne[0];
+    int64_t M = op->ne[1] > 0 ? op->ne[1] : 1;
+    if (!dst || !x || D <= 0) return -1;
+
+    for (int64_t m = 0; m < M; ++m) {
+        const float *xr = x + m * D;
+        float *yr = dst + m * D;
+        for (int64_t d = 0; d < D; ++d) {
+            float alpha = decay_w ? (1.0f / (1.0f + expf(-decay_w[d]))) : 0.9f;
+            float prev = state ? state[d] : 0.0f;
+            float next = alpha * prev + (1.0f - alpha) * xr[d];
+            if (state) state[d] = next;
+            yr[d] = next;
+        }
+    }
+    return 0;
+}
+
 static int cpu_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
     (void)ctx;
     (void)stream;
     if (!op) return -1;
     switch (op->op) {
-        case HG4_OP_EMBED:       return cpu_op_embed(op);
-        case HG4_OP_RMSNORM:     return cpu_op_rmsnorm(op);
-        case HG4_OP_MATMUL_RAW:  return cpu_op_matmul_raw(op);
-        case HG4_OP_MATMUL_HG4R: return cpu_op_matmul_hg4r(op);
-        case HG4_OP_ROPE:        return cpu_op_rope(op);
-        case HG4_OP_ATTN_PAGED:  return cpu_op_attn_paged(op);
-        case HG4_OP_SWIGLU:      return cpu_op_swiglu(op);
-        case HG4_OP_ADD:         return cpu_op_add(op);
-        case HG4_OP_GET_ROWS:    return cpu_op_get_rows(op);
-        case HG4_OP_COPY:        return cpu_op_copy(op);
-        default:                 return -1;
+        case HG4_OP_EMBED:         return cpu_op_embed(op);
+        case HG4_OP_RMSNORM:       return cpu_op_rmsnorm(op);
+        case HG4_OP_MATMUL_RAW:    return cpu_op_matmul_raw(op);
+        case HG4_OP_MATMUL_HG4R:   return cpu_op_matmul_hg4r(op);
+        case HG4_OP_ROPE:          return cpu_op_rope(op);
+        case HG4_OP_ATTN_PAGED:    return cpu_op_attn_paged(op);
+        case HG4_OP_SWIGLU:        return cpu_op_swiglu(op);
+        case HG4_OP_ADD:           return cpu_op_add(op);
+        case HG4_OP_MOE_ROUTE:     return cpu_op_moe_route(op);
+        case HG4_OP_MOE_FFN:       return cpu_op_moe_ffn(op);
+        case HG4_OP_CONV1D_CAUSAL: return cpu_op_conv1d_causal(op);
+        case HG4_OP_GDN_STEP:      return cpu_op_gdn_step(op);
+        case HG4_OP_GET_ROWS:      return cpu_op_get_rows(op);
+        case HG4_OP_COPY:          return cpu_op_copy(op);
+        default:                   return -1;
     }
 }
 

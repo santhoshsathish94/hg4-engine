@@ -469,17 +469,35 @@ void *hg4_g_moe(hg4_gctx *g, void *x_ptr, int il) {
     hg4_gval_t *x = ensure_dev(g, (hg4_gval_t *)x_ptr, g->cur_dev);
     if (!x) return NULL;
 
-    hg4_gval_t *route = alloc_val(g, g->cur_dev, g->m->n_expert_used, x->ne[1], 1, 1, HG4_DTYPE_RAW0_F32);
+    char name[96];
+    snprintf(name, sizeof(name), "blk.%d.ffn_gate_inp.weight", il);
+    const hg4_tensor_t *w_router = hg4_model_tensor(g->m, name);
+    snprintf(name, sizeof(name), "blk.%d.ffn_up_exps.weight", il);
+    const hg4_tensor_t *w_up_exps = hg4_model_tensor(g->m, name);
+    snprintf(name, sizeof(name), "blk.%d.ffn_down_exps.weight", il);
+    const hg4_tensor_t *w_dn_exps = hg4_model_tensor(g->m, name);
+
+    hg4_gval_t *r_in = x;
+    if (w_router) {
+        r_in = (hg4_gval_t *)hg4_g_linear(g, x, w_router, NULL);
+        if (!r_in) return NULL;
+    }
+
+    int64_t top_k = g->m->n_expert_used > 0 ? (int64_t)g->m->n_expert_used : 1;
+    int64_t n_exp = g->m->n_expert > 0 ? (int64_t)g->m->n_expert : top_k;
+    int64_t f_exp = (w_dn_exps && w_dn_exps->ne[2] > 0) ? w_dn_exps->ne[2] : (g->m->n_ff > 0 ? (int64_t)g->m->n_ff : x->ne[0]);
+
+    hg4_gval_t *route = alloc_val(g, g->cur_dev, 2 * top_k, x->ne[1], 1, 1, HG4_DTYPE_RAW0_F32);
     if (!route) return NULL;
     hg4_op_desc_t *rop = push_op(g, HG4_OP_MOE_ROUTE, g->cur_dev);
     if (!rop) return NULL;
     rop->dst    = route->ptr;
-    rop->src[0] = x->ptr;
+    rop->src[0] = r_in->ptr;
     memcpy(rop->ne, route->ne, sizeof(rop->ne));
     rop->dtype  = route->dtype;
     rop->ip[0]  = il;
-    rop->ip[1]  = (int32_t)g->m->n_expert;
-    rop->ip[2]  = (int32_t)g->m->n_expert_used;
+    rop->ip[1]  = (int32_t)n_exp;
+    rop->ip[2]  = (int32_t)top_k;
 
     hg4_gval_t *out = alloc_val(g, g->cur_dev, x->ne[0], x->ne[1], x->ne[2], x->ne[3], x->dtype);
     if (!out) return NULL;
@@ -488,9 +506,14 @@ void *hg4_g_moe(hg4_gctx *g, void *x_ptr, int il) {
     fop->dst    = out->ptr;
     fop->src[0] = x->ptr;
     fop->src[1] = route->ptr;
+    fop->src[2] = resolve_weight(g, w_up_exps, g->cur_dev);
+    fop->src[3] = resolve_weight(g, w_dn_exps, g->cur_dev);
     memcpy(fop->ne, out->ne, sizeof(fop->ne));
     fop->dtype  = out->dtype;
     fop->ip[0]  = il;
+    fop->ip[1]  = (int32_t)n_exp;
+    fop->ip[2]  = (int32_t)top_k;
+    fop->ip[3]  = (int32_t)f_exp;
     return out;
 }
 
@@ -499,15 +522,28 @@ void *hg4_g_gdn(hg4_gctx *g, void *x_ptr, int il) {
     hg4_gval_t *x = ensure_dev(g, (hg4_gval_t *)x_ptr, g->cur_dev);
     if (!x) return NULL;
 
+    char name[96];
+    const hg4_tensor_t *w_conv  = NULL;
+    const hg4_tensor_t *w_decay = NULL;
+    if (g->m) {
+        snprintf(name, sizeof(name), "blk.%d.ssm_conv1d.weight", il);
+        w_conv = hg4_model_tensor(g->m, name);
+        snprintf(name, sizeof(name), "blk.%d.ssm_a.weight", il);
+        w_decay = hg4_model_tensor(g->m, name);
+    }
+
     hg4_gval_t *conv = alloc_val(g, g->cur_dev, x->ne[0], x->ne[1], x->ne[2], x->ne[3], x->dtype);
     if (!conv) return NULL;
     hg4_op_desc_t *cop = push_op(g, HG4_OP_CONV1D_CAUSAL, g->cur_dev);
     if (!cop) return NULL;
     cop->dst    = conv->ptr;
     cop->src[0] = x->ptr;
+    cop->src[1] = resolve_weight(g, w_conv, g->cur_dev);
+    cop->src[2] = (g->pool && g->pool->rs_conv[g->cur_dev]) ? g->pool->rs_conv[g->cur_dev] : NULL;
     memcpy(cop->ne, conv->ne, sizeof(cop->ne));
     cop->dtype  = conv->dtype;
     cop->ip[0]  = il;
+    cop->ip[1]  = 4;
 
     hg4_gval_t *out = alloc_val(g, g->cur_dev, x->ne[0], x->ne[1], x->ne[2], x->ne[3], x->dtype);
     if (!out) return NULL;
@@ -515,6 +551,8 @@ void *hg4_g_gdn(hg4_gctx *g, void *x_ptr, int il) {
     if (!gop) return NULL;
     gop->dst    = out->ptr;
     gop->src[0] = conv->ptr;
+    gop->src[1] = resolve_weight(g, w_decay, g->cur_dev);
+    gop->src[2] = (g->pool && g->pool->rs_ssm[g->cur_dev]) ? g->pool->rs_ssm[g->cur_dev] : NULL;
     memcpy(gop->ne, out->ne, sizeof(gop->ne));
     gop->dtype  = out->dtype;
     gop->ip[0]  = il;

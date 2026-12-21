@@ -7,6 +7,7 @@
 #include <string.h>
 
 extern const hg4_arch_t hg4_arch_llama;
+extern const hg4_arch_t hg4_arch_qwen4;
 
 typedef struct hg4_v2_session {
     hg4_model_t       model;
@@ -21,6 +22,7 @@ hg4_v2_session_t *hg4_v2_open(const char *hg4_path, const char *backend_kind,
                               uint32_t kv_cap, uint32_t n_slots) {
     if (!hg4_path || !backend_kind || n_devs <= 0 || n_devs > HG4_MAX_DEV) return NULL;
     hg4_register_arch(&hg4_arch_llama);
+    hg4_register_arch(&hg4_arch_qwen4);
 
     hg4_v2_session_t *s = (hg4_v2_session_t *)calloc(1, sizeof(hg4_v2_session_t));
     if (!s) return NULL;

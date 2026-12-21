@@ -895,6 +895,104 @@ __global__ void cuda_add_kernel(float *dst, const float *a, const float *b, int6
     if (idx < n) dst[idx] = a[idx] + b[idx];
 }
 
+__global__ void cuda_moe_route_kernel(float *dst, const float *logits, int64_t M, int64_t n_exp, int64_t top_k) {
+    int64_t m = blockIdx.x;
+    if (m >= M || threadIdx.x != 0) return;
+    const float *row = logits + m * n_exp;
+    int32_t *out_idx = (int32_t *)(dst + m * (2 * top_k));
+    float   *out_w   = dst + m * (2 * top_k) + top_k;
+
+    float maxv = row[0];
+    for (int64_t e = 1; e < n_exp; ++e) if (row[e] > maxv) maxv = row[e];
+    float sum_all = 0.0f;
+    for (int64_t e = 0; e < n_exp; ++e) sum_all += expf(row[e] - maxv);
+    float inv_all = sum_all > 0.0f ? (1.0f / sum_all) : (1.0f / (float)n_exp);
+
+    for (int64_t k = 0; k < top_k; ++k) {
+        int64_t best_e = 0;
+        float best_v = -1e30f;
+        for (int64_t e = 0; e < n_exp; ++e) {
+            int used = 0;
+            for (int64_t p = 0; p < k; ++p) if (out_idx[p] == (int32_t)e) { used = 1; break; }
+            if (!used && row[e] > best_v) { best_v = row[e]; best_e = e; }
+        }
+        out_idx[k] = (int32_t)best_e;
+        out_w[k]   = expf(best_v - maxv) * inv_all;
+    }
+    float wsum = 0.0f;
+    for (int64_t k = 0; k < top_k; ++k) wsum += out_w[k];
+    if (wsum > 0.0f) for (int64_t k = 0; k < top_k; ++k) out_w[k] /= wsum;
+}
+
+__global__ void cuda_moe_ffn_kernel(
+    float *dst, const float *x, const float *route,
+    const float *w_up, const float *w_dn,
+    int64_t D, int64_t M, int64_t n_exp, int64_t top_k, int64_t F
+) {
+    int64_t d = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t m = blockIdx.y;
+    if (d >= D || m >= M) return;
+    if (!w_up || !w_dn) { dst[m * D + d] = x[m * D + d]; return; }
+
+    const float   *xr  = x + m * D;
+    const int32_t *idx = (const int32_t *)(route + m * (2 * top_k));
+    const float   *wt  = route + m * (2 * top_k) + top_k;
+    float out_v = 0.0f;
+    for (int64_t k = 0; k < top_k; ++k) {
+        int64_t e = idx[k];
+        if (e < 0 || e >= n_exp) continue;
+        float we = wt[k];
+        const float *eg = w_up + (size_t)e * (size_t)(2 * F * D);
+        const float *eu = eg + (size_t)(F * D);
+        const float *ed = w_dn + (size_t)e * (size_t)(D * F) + (size_t)d * (size_t)F;
+        float acc = 0.0f;
+        for (int64_t f = 0; f < F; ++f) {
+            float gv = 0.0f, uv = 0.0f;
+            const float *egr = eg + (size_t)f * (size_t)D;
+            const float *eur = eu + (size_t)f * (size_t)D;
+            for (int64_t c = 0; c < D; ++c) { gv += xr[c] * egr[c]; uv += xr[c] * eur[c]; }
+            acc += ((gv / (1.0f + expf(-gv))) * uv) * ed[f];
+        }
+        out_v += we * acc;
+    }
+    dst[m * D + d] = out_v;
+}
+
+__global__ void cuda_conv1d_causal_kernel(
+    float *dst, const float *x, const float *w, float *state, int64_t D, int64_t M, int64_t K
+) {
+    int64_t d = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    for (int64_t m = 0; m < M; ++m) {
+        float xv = x[m * D + d];
+        float acc = 0.0f;
+        if (state) {
+            float *sd = state + d * K;
+            for (int64_t k = 0; k < K - 1; ++k) sd[k] = sd[k + 1];
+            sd[K - 1] = xv;
+            for (int64_t k = 0; k < K; ++k) acc += sd[k] * (w ? w[d * K + k] : (k == K - 1 ? 1.0f : 0.0f));
+        } else {
+            acc = xv * (w ? w[d * K + (K - 1)] : 1.0f);
+        }
+        dst[m * D + d] = acc / (1.0f + expf(-acc));
+    }
+}
+
+__global__ void cuda_gdn_step_kernel(
+    float *dst, const float *x, const float *decay_w, float *state, int64_t D, int64_t M
+) {
+    int64_t d = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    float alpha = decay_w ? (1.0f / (1.0f + expf(-decay_w[d]))) : 0.9f;
+    float prev = state ? state[d] : 0.0f;
+    for (int64_t m = 0; m < M; ++m) {
+        float next = alpha * prev + (1.0f - alpha) * x[m * D + d];
+        prev = next;
+        dst[m * D + d] = next;
+    }
+    if (state) state[d] = prev;
+}
+
 static void *cuda_alloc_buf(void *ctx, size_t bytes, size_t align, int host_pinned) {
     (void)align;
     hg4_cuda_ctx_t *c = (hg4_cuda_ctx_t *)ctx;
@@ -961,6 +1059,10 @@ static bool cuda_supports_op(void *ctx, const hg4_op_desc_t *op) {
         case HG4_OP_ATTN_PAGED:
         case HG4_OP_SWIGLU:
         case HG4_OP_ADD:
+        case HG4_OP_MOE_ROUTE:
+        case HG4_OP_MOE_FFN:
+        case HG4_OP_CONV1D_CAUSAL:
+        case HG4_OP_GDN_STEP:
         case HG4_OP_GET_ROWS:
         case HG4_OP_COPY:
             return true;
@@ -1120,6 +1222,48 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
             if (!op->dst || !op->src[0] || !op->src[1] || n <= 0) return -1;
             cuda_add_kernel<<<(unsigned int)((n + 255) / 256), 256, 0, s>>>(
                 (float *)op->dst, (const float *)op->src[0], (const float *)op->src[1], n);
+            break;
+        }
+        case HG4_OP_MOE_ROUTE: {
+            int64_t top_k = op->ip[2] > 0 ? op->ip[2] : (op->ne[0] > 0 ? op->ne[0] : 1);
+            int64_t M     = op->ne[1] > 0 ? op->ne[1] : 1;
+            int64_t n_exp = op->ip[1] > 0 ? op->ip[1] : top_k;
+            if (!op->dst || !op->src[0] || top_k <= 0 || n_exp <= 0) return -1;
+            if (top_k > n_exp) top_k = n_exp;
+            cuda_moe_route_kernel<<<(unsigned int)M, 1, 0, s>>>(
+                (float *)op->dst, (const float *)op->src[0], M, n_exp, top_k);
+            break;
+        }
+        case HG4_OP_MOE_FFN: {
+            int64_t D     = op->ne[0];
+            int64_t M     = op->ne[1] > 0 ? op->ne[1] : 1;
+            int64_t n_exp = op->ip[1] > 0 ? op->ip[1] : 1;
+            int64_t top_k = op->ip[2] > 0 ? op->ip[2] : 1;
+            int64_t F     = op->ip[3] > 0 ? op->ip[3] : D;
+            if (!op->dst || !op->src[0] || !op->src[1] || D <= 0) return -1;
+            dim3 grid((unsigned int)((D + 255) / 256), (unsigned int)M, 1);
+            cuda_moe_ffn_kernel<<<grid, 256, 0, s>>>(
+                (float *)op->dst, (const float *)op->src[0], (const float *)op->src[1],
+                (const float *)op->src[2], (const float *)op->src[3], D, M, n_exp, top_k, F);
+            break;
+        }
+        case HG4_OP_CONV1D_CAUSAL: {
+            int64_t D = op->ne[0];
+            int64_t M = op->ne[1] > 0 ? op->ne[1] : 1;
+            int64_t K = op->ip[1] > 0 ? op->ip[1] : 4;
+            if (!op->dst || !op->src[0] || D <= 0) return -1;
+            cuda_conv1d_causal_kernel<<<(unsigned int)((D + 255) / 256), 256, 0, s>>>(
+                (float *)op->dst, (const float *)op->src[0], (const float *)op->src[1],
+                (float *)(uintptr_t)op->src[2], D, M, K);
+            break;
+        }
+        case HG4_OP_GDN_STEP: {
+            int64_t D = op->ne[0];
+            int64_t M = op->ne[1] > 0 ? op->ne[1] : 1;
+            if (!op->dst || !op->src[0] || D <= 0) return -1;
+            cuda_gdn_step_kernel<<<(unsigned int)((D + 255) / 256), 256, 0, s>>>(
+                (float *)op->dst, (const float *)op->src[0], (const float *)op->src[1],
+                (float *)(uintptr_t)op->src[2], D, M);
             break;
         }
         case HG4_OP_COPY: {

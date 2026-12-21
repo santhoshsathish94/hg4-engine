@@ -167,20 +167,69 @@ def write_tiny_e2e(dst: str) -> None:
     print(f"WROTE {dst} ({os.path.getsize(dst)} bytes)")
 
 
+def write_tiny_qwen4(dst: str) -> None:
+    """Write deterministic 2-layer Hybrid GDN (layer 0) + Attention (layer 1) + 4-expert top-2 MoE fixture."""
+    rng = np.random.default_rng(7)
+    w = HG4FWriter()
+    w.add_kv("general.architecture", "qwen4")
+    w.add_kv("general.name", "tiny-qwen4-hybrid-moe")
+    w.add_kv("hg4.group_size", 16, KVType.U32)
+    w.add_kv("hg4.hadamard", "wht")
+    w.add_kv("hg4.layer_types", [3, 0], KVType.ARR, KVType.U8)  # 3=HG4_LYR_GDN, 0=HG4_LYR_ATTN
+    w.add_kv("qwen4.block_count", 2, KVType.U32)
+    w.add_kv("qwen4.embedding_length", 64, KVType.U32)
+    w.add_kv("qwen4.attention.head_count", 4, KVType.U32)
+    w.add_kv("qwen4.attention.head_count_kv", 2, KVType.U32)
+    w.add_kv("qwen4.feed_forward_length", 32, KVType.U32)
+    w.add_kv("qwen4.expert_count", 4, KVType.U32)
+    w.add_kv("qwen4.expert_used_count", 2, KVType.U32)
+    w.add_kv("qwen4.context_length", 128, KVType.U32)
+    w.add_kv("qwen4.rope.freq_base", 10000.0, KVType.F32)
+    w.add_kv("qwen4.attention.layer_norm_rms_epsilon", 1e-6, KVType.F32)
+
+    def f32(shape: tuple[int, ...], scale: float = 0.05) -> bytes:
+        return (rng.standard_normal(shape) * scale).astype(np.float32).tobytes()
+
+    w.add_tensor("token_embd.weight", f32((32, 64)), (32, 64), DType.RAW0_F32, Place.HOST)
+    w.add_tensor("output_norm.weight", np.ones(64, dtype=np.float32).tobytes(), (64,), DType.RAW0_F32, Place.GPU)
+
+    for il in range(2):
+        w.add_tensor(f"blk.{il}.attn_norm.weight", np.ones(64, dtype=np.float32).tobytes(), (64,), DType.RAW0_F32, Place.GPU)
+        if il == 0:
+            w.add_tensor(f"blk.{il}.ssm_conv1d.weight", f32((64, 4), 0.2), (64, 4), DType.RAW0_F32, Place.GPU)
+            w.add_tensor(f"blk.{il}.ssm_a.weight", f32((64,), 0.5), (64,), DType.RAW0_F32, Place.GPU)
+        else:
+            w.add_tensor(f"blk.{il}.attn_q.weight", f32((64, 64)), (64, 64), DType.RAW0_F32, Place.GPU)
+            w.add_tensor(f"blk.{il}.attn_k.weight", f32((32, 64)), (32, 64), DType.RAW0_F32, Place.GPU)
+            w.add_tensor(f"blk.{il}.attn_v.weight", f32((32, 64)), (32, 64), DType.RAW0_F32, Place.GPU)
+            w.add_tensor(f"blk.{il}.attn_output.weight", f32((64, 64)), (64, 64), DType.RAW0_F32, Place.GPU)
+        w.add_tensor(f"blk.{il}.ffn_norm.weight", np.ones(64, dtype=np.float32).tobytes(), (64,), DType.RAW0_F32, Place.GPU)
+        w.add_tensor(f"blk.{il}.ffn_gate_inp.weight", f32((4, 64), 0.2), (4, 64), DType.RAW0_F32, Place.GPU)
+        w.add_tensor(f"blk.{il}.ffn_up_exps.weight", f32((4, 64, 64)), (4, 64, 64), DType.RAW0_F32, Place.GPU)
+        w.add_tensor(f"blk.{il}.ffn_down_exps.weight", f32((4, 64, 32)), (4, 64, 32), DType.RAW0_F32, Place.GPU)
+
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    w.write(dst)
+    print(f"WROTE {dst} ({os.path.getsize(dst)} bytes)")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Pack an HG4-16R model directory into a single HG4F v1 file.")
     ap.add_argument("--src", help="Input HG4-16R model directory (with config.json, passthrough.safetensors, weights/)")
     ap.add_argument("--dst", required=True, help="Output .hg4 (HG4F v1) file path")
     ap.add_argument("--ctx-len", type=int, default=8192, help="Context length metadata to record")
     ap.add_argument("--prefix", default=None, help="Optional HF weight prefix (auto-detected if omitted)")
-    ap.add_argument("--tiny-e2e", action="store_true", help="Generate deterministic 2-layer test fixture instead")
+    ap.add_argument("--tiny-e2e", action="store_true", help="Generate deterministic 2-layer Llama test fixture")
+    ap.add_argument("--tiny-qwen4", action="store_true", help="Generate deterministic 2-layer Qwen4 Hybrid GDN+MoE fixture")
     args = ap.parse_args()
 
     if args.tiny_e2e:
         write_tiny_e2e(args.dst)
+    elif args.tiny_qwen4:
+        write_tiny_qwen4(args.dst)
     else:
         if not args.src:
-            ap.error("--src is required unless --tiny-e2e is set")
+            ap.error("--src is required unless --tiny-e2e or --tiny-qwen4 is set")
         pack_hg4_dir(args.src, args.dst, ctx_len=args.ctx_len, prefix=args.prefix)
 
 
