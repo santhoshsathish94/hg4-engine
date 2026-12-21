@@ -79,7 +79,8 @@ def test_v2_openai_http_and_sse_server(tmp_path: Path) -> None:
             assert r.status == 200
             data = json.loads(r.read().decode("utf-8"))
             assert data["choices"][0]["message"]["role"] == "assistant"
-            assert data["usage"]["completion_tokens"] >= 1
+            assert data["hg4_metrics"]["completion_tokens"] >= 1
+            assert data["hg4_metrics"]["backend"] == "hg4_v2"
 
         req_sse_body = json.dumps({
             "model": str(hg4_path),
