@@ -285,52 +285,63 @@ static void *worker_main(void *arg) {
         }
         if (g_stop && n_pulled == 0 && n_active == 0) break;
 
-        /* 2. Batched prefill: combine all newly pulled prompts into ONE hg4_v2_forward_argmax call! */
+        /* 2. Headroom-safe batched prefill (chunks <= 64 tokens so activation arena never overflows) */
         if (n_pulled > 0) {
-            int tot_p = 0;
-            for (int i = 0; i < n_pulled; ++i) tot_p += pulled[i]->n_prompt;
-            int32_t  *ptok = (int32_t *)malloc((size_t)tot_p * sizeof(int32_t));
-            int32_t  *ppos = (int32_t *)malloc((size_t)tot_p * sizeof(int32_t));
-            uint64_t *pmsk = (uint64_t *)malloc((size_t)tot_p * sizeof(uint64_t));
-            uint8_t  *pout = (uint8_t *)calloc((size_t)tot_p, 1);
-            int32_t  *parg = (int32_t *)malloc((size_t)n_pulled * sizeof(int32_t));
-            int assigned[64];
-
-            int off = 0;
-            for (int i = 0; i < n_pulled; ++i) {
-                int sid = free_slots[--n_free];
-                assigned[i] = sid;
-                for (int j = 0; j < pulled[i]->n_prompt; ++j) {
-                    ptok[off] = pulled[i]->prompt_ids[j];
-                    ppos[off] = j;
-                    pmsk[off] = (1ULL << sid);
-                    pout[off] = (j == pulled[i]->n_prompt - 1) ? 1 : 0;
-                    off++;
+            int p_idx = 0;
+            while (p_idx < n_pulled) {
+                int chunk_end = p_idx;
+                int tot_p = 0;
+                while (chunk_end < n_pulled && (chunk_end == p_idx || tot_p + pulled[chunk_end]->n_prompt <= 64)) {
+                    tot_p += pulled[chunk_end]->n_prompt;
+                    chunk_end++;
                 }
-            }
-            int rc = hg4_v2_forward_argmax(w->sess, ptok, ppos, pmsk, pout, (uint32_t)tot_p, parg);
-            for (int i = 0; i < n_pulled; ++i) {
-                active_slot_t st;
-                st.slot_id   = assigned[i];
-                st.item      = pulled[i];
-                st.pos       = pulled[i]->n_prompt;
-                st.next_tok  = (rc == 0) ? parg[i] : 0;
-                st.batch_max = n_pulled;
-                if (rc != 0 || is_eos(c, st.next_tok)) {
-                    finish_slot(w, &st, rc != 0);
-                    free_slots[n_free++] = st.slot_id;
-                } else {
-                    st.item->out_ids[st.item->n_out++] = st.next_tok;
-                    int hit_cap = (st.item->max_tokens > 0 && st.item->n_out >= st.item->max_tokens) || (st.pos >= c->kv_cap);
-                    if (hit_cap) {
-                        finish_slot(w, &st, 0);
-                        free_slots[n_free++] = st.slot_id;
-                    } else {
-                        active[n_active++] = st;
+                int n_ch = chunk_end - p_idx;
+                int32_t  *ptok = (int32_t *)malloc((size_t)tot_p * sizeof(int32_t));
+                int32_t  *ppos = (int32_t *)malloc((size_t)tot_p * sizeof(int32_t));
+                uint64_t *pmsk = (uint64_t *)malloc((size_t)tot_p * sizeof(uint64_t));
+                uint8_t  *pout = (uint8_t *)calloc((size_t)tot_p, 1);
+                int32_t  *parg = (int32_t *)malloc((size_t)n_ch * sizeof(int32_t));
+                int assigned[64];
+
+                int off = 0;
+                for (int i = 0; i < n_ch; ++i) {
+                    work_item_t *it = pulled[p_idx + i];
+                    int sid = free_slots[--n_free];
+                    assigned[i] = sid;
+                    for (int j = 0; j < it->n_prompt; ++j) {
+                        ptok[off] = it->prompt_ids[j];
+                        ppos[off] = j;
+                        pmsk[off] = (1ULL << sid);
+                        pout[off] = (j == it->n_prompt - 1) ? 1 : 0;
+                        off++;
                     }
                 }
+                int rc = hg4_v2_forward_argmax(w->sess, ptok, ppos, pmsk, pout, (uint32_t)tot_p, parg);
+                for (int i = 0; i < n_ch; ++i) {
+                    work_item_t *it = pulled[p_idx + i];
+                    active_slot_t st;
+                    st.slot_id   = assigned[i];
+                    st.item      = it;
+                    st.pos       = it->n_prompt;
+                    st.next_tok  = (rc == 0) ? parg[i] : 0;
+                    st.batch_max = n_pulled;
+                    if (rc != 0 || is_eos(c, st.next_tok)) {
+                        finish_slot(w, &st, rc != 0);
+                        free_slots[n_free++] = st.slot_id;
+                    } else {
+                        st.item->out_ids[st.item->n_out++] = st.next_tok;
+                        int hit_cap = (st.item->max_tokens > 0 && st.item->n_out >= st.item->max_tokens) || (st.pos >= c->kv_cap);
+                        if (hit_cap) {
+                            finish_slot(w, &st, 0);
+                            free_slots[n_free++] = st.slot_id;
+                        } else {
+                            active[n_active++] = st;
+                        }
+                    }
+                }
+                free(ptok); free(ppos); free(pmsk); free(pout); free(parg);
+                p_idx = chunk_end;
             }
-            free(ptok); free(ppos); free(pmsk); free(pout); free(parg);
         }
 
         if (n_active == 0) continue;
