@@ -465,33 +465,38 @@ class HG4V2EngineAdapter:
         prompt_ids = self._encode(prompt)
         n_prompt = len(prompt_ids)
         gen_ids: list[int] = []
-        eos_ids = {128001, 128009, 2}
+        eos_ids = {128001, 128009, 2} if self.session.vocab_size > 256 else set()
 
         with self._lock:
+            t0 = time.perf_counter_ns()
             logits = self.session.forward(prompt_ids, list(range(n_prompt)))
+            pf_ms = (time.perf_counter_ns() - t0) / 1e6
             next_tok = max(range(len(logits)), key=lambda i: logits[i])
             pos = n_prompt
+            td0 = time.perf_counter_ns()
             for step in range(max(1, int(max_tokens))):
                 if next_tok in eos_ids:
                     break
                 gen_ids.append(next_tok)
                 piece = self._decode([next_tok])
-                yield {"delta": piece}
+                yield {"event": "token", "text": piece}
                 if step + 1 >= int(max_tokens):
                     break
                 logits = self.session.forward([next_tok], [pos])
                 next_tok = max(range(len(logits)), key=lambda i: logits[i])
                 pos += 1
+            dec_ms = (time.perf_counter_ns() - td0) / 1e6
 
         full_text = self._decode(gen_ids)
         yield {
-            "done": True,
+            "event": "done",
             "text": full_text,
-            "tool_calls": _extract_tool_calls(full_text),
-            "usage": {
+            "meta": {
                 "prompt_tokens": n_prompt,
                 "completion_tokens": len(gen_ids),
-                "total_tokens": n_prompt + len(gen_ids),
+                "prefill_ms": round(pf_ms, 2),
+                "decode_ms": round(dec_ms, 2),
+                "backend": "hg4_v2",
             },
         }
 
