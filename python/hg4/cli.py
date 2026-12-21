@@ -43,21 +43,32 @@ def _cmd_info(as_json: bool = False) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    file_cfg: dict[str, object] = {}
+    if args.config:
+        file_cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+
+    def _pick(name: str, cli_val: object) -> object:
+        return file_cfg[name] if (name in file_cfg and cli_val is None) else cli_val
+
     mtp_val = "1" if args.mtp else "0"
     os.environ["HG4_MTP"] = mtp_val
     os.environ["CLOVER_QWEN4_MTP"] = mtp_val
     cfg = HG4ServerConfig(
-        model=args.model,
-        host=args.host,
-        port=args.port,
-        slots=args.slots,
-        prefix_cache=args.prefix_cache,
-        gpus=args.gpus,
-        cors_origin=args.cors,
-        mtp=args.mtp,
-        memory_db=args.memory_db,
-        memory_dsn=args.memory_dsn,
-        v2=args.v2,
+        model=str(_pick("model", args.model)),
+        host=str(_pick("host", args.host) or "127.0.0.1"),
+        port=int(_pick("port", args.port) or 8080),
+        slots=int(_pick("slots", args.slots) or 32),
+        prefix_cache=bool(args.prefix_cache),
+        gpus=str(_pick("gpus", args.gpus) or "auto"),
+        cors_origin=args.cors or (str(file_cfg["cors_origin"]) if "cors_origin" in file_cfg else None),
+        mtp=bool(args.mtp),
+        memory_db=args.memory_db or (str(file_cfg["memory_db"]) if "memory_db" in file_cfg else None),
+        memory_dsn=args.memory_dsn or (str(file_cfg["memory_dsn"]) if "memory_dsn" in file_cfg else None),
+        v2=bool(args.v2 or file_cfg.get("v2", False)),
+        workers=int(_pick("workers", args.workers)) if _pick("workers", args.workers) is not None else None,
+        kv_cap=int(_pick("kv_cap", args.kv_cap) or 8192),
+        default_max_tokens=int(_pick("default_max_tokens", args.default_max_tokens) or 0),
+        queue_size=int(_pick("queue_size", args.queue_size) or 256),
     )
     serve(cfg)
     return 0
@@ -143,6 +154,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--memory-db", default=None, help="Optional SQLite FTS5 path for persistent >1M-token memory recall")
     p_serve.add_argument("--memory-dsn", default=None, help="Optional PostgreSQL DSN for multi-worker persistent memory recall")
     p_serve.add_argument("--v2", action="store_true", help="Use opt-in HG4 v2 Universal Runtime for .hg4 (HG4F v1) files")
+    p_serve.add_argument("--workers", type=int, default=None, help="Number of independent queue workers (default: auto = 1 per GPU)")
+    p_serve.add_argument("--kv-cap", type=int, default=None, help="Total KV pool cells per worker (default: 8192)")
+    p_serve.add_argument("--default-max-tokens", type=int, default=None, help="Fallback max_tokens when omitted in request (default: 0 = natural EOS)")
+    p_serve.add_argument("--queue-size", type=int, default=None, help="HTTP socket accept queue size (default: 256)")
+    p_serve.add_argument("--config", default=None, help="Optional JSON config file supplying server parameters")
 
     p_conv = sub.add_parser("convert", help="Convert a Hugging Face safetensors model to deterministic .hg4 format")
     p_conv.add_argument("hf_model", help="Local safetensors directory or Hugging Face repo ID")

@@ -51,6 +51,10 @@ class HG4ServerConfig:
     memory_db: str | None = None
     memory_dsn: str | None = None
     v2: bool = False
+    workers: int | None = None
+    kv_cap: int = 8192
+    default_max_tokens: int = 0  # 0 = generate naturally to EOS (bounded only by kv_cap)
+    queue_size: int = 256
 
 
 def _inject_tools_into_messages(
@@ -414,7 +418,7 @@ class _V2WorkItem:
 
     def __init__(self, msgs: list[dict[str, Any]], max_tokens: int) -> None:
         self.msgs = msgs
-        self.max_tokens = max(1, int(max_tokens))
+        self.max_tokens = max(0, int(max_tokens))  # 0 = natural EOS up to kv_cap
         self.t_enqueued = time.perf_counter_ns()
         self.q: "queue.Queue[dict[str, Any] | None]" = queue.Queue()
 
@@ -435,7 +439,7 @@ class _V2SlotReq:
         self.item = item
         self.prompt_ids = prompt_ids
         self.start_pos = start_pos
-        self.max_tokens = item.max_tokens
+        self.max_tokens = int(item.max_tokens)  # 0 = natural EOS up to kv_cap
         self.prefix_hit = prefix_hit
         self.worker_id = worker_id
         self.next_tok = 0
@@ -464,6 +468,7 @@ class _V2IndependentWorker:
         self.worker_id = worker_id
         self.work_q = work_q
         self.slots = max(2, min(int(slots), 63))
+        self.kv_cap = int(kv_cap)
         self.prefix_cache = prefix_cache
         self._tok = tok
         self._stopped = False
@@ -578,7 +583,8 @@ class _V2IndependentWorker:
                     else:
                         r.gen_ids.append(r.next_tok)
                         r.q.put({"event": "token", "text": self._decode([r.next_tok])})
-                        if len(r.gen_ids) >= r.max_tokens:
+                        hit_cap = (r.max_tokens > 0 and len(r.gen_ids) >= r.max_tokens) or (r.pos >= self.kv_cap)
+                        if hit_cap:
                             self._finish(r)
                         else:
                             self._active.append(r)
@@ -620,7 +626,8 @@ class _V2IndependentWorker:
                     continue
                 r.gen_ids.append(r.next_tok)
                 r.q.put({"event": "token", "text": self._decode([r.next_tok])})
-                if len(r.gen_ids) >= r.max_tokens:
+                hit_cap = (r.max_tokens > 0 and len(r.gen_ids) >= r.max_tokens) or (r.pos >= self.kv_cap)
+                if hit_cap:
                     self._finish(r)
                 else:
                     still_active.append(r)
@@ -784,7 +791,11 @@ class MemoryEngineWrapper:
             self.memory.ingest(self.session_id, "assistant", assistant_text)
 
 
-def make_handler(engine: InferenceEngine, cors_origin: str | None = None) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    engine: InferenceEngine,
+    cors_origin: str | None = None,
+    default_max_tokens: int = 0,
+) -> type[BaseHTTPRequestHandler]:
     class HG4RequestHandler(BaseHTTPRequestHandler):
         disable_nagle_algorithm = True
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -871,7 +882,8 @@ def make_handler(engine: InferenceEngine, cors_origin: str | None = None) -> typ
                 return
 
             msgs = body.get("messages") or []
-            max_tokens = int(body.get("max_tokens") or 128)
+            raw_mt = body.get("max_tokens")
+            max_tokens = int(raw_mt) if raw_mt is not None else int(default_max_tokens)
             temperature = float(body.get("temperature") or 0.0)
             tools = body.get("tools")
             tool_choice = body.get("tool_choice")
@@ -978,10 +990,15 @@ def create_http_server(
     port: int,
     engine: InferenceEngine,
     cors_origin: str | None = None,
+    default_max_tokens: int = 0,
+    queue_size: int = 256,
 ) -> ThreadingHTTPServer:
     ThreadingHTTPServer.allow_reuse_address = True
-    ThreadingHTTPServer.request_queue_size = 128
-    return ThreadingHTTPServer((host, port), make_handler(engine, cors_origin=cors_origin))
+    ThreadingHTTPServer.request_queue_size = int(queue_size)
+    return ThreadingHTTPServer(
+        (host, port),
+        make_handler(engine, cors_origin=cors_origin, default_max_tokens=default_max_tokens),
+    )
 
 
 def load_engine(cfg: HG4ServerConfig) -> InferenceEngine:
@@ -1004,6 +1021,8 @@ def load_engine(cfg: HG4ServerConfig) -> InferenceEngine:
             prefix_cache=cfg.prefix_cache,
             backend=be_kind,
             devs=devs,
+            kv_cap=cfg.kv_cap,
+            workers=cfg.workers,
         )
     else:
         if not model_path.is_dir():
@@ -1036,7 +1055,14 @@ def load_engine(cfg: HG4ServerConfig) -> InferenceEngine:
 
 def serve(cfg: HG4ServerConfig) -> None:
     engine = load_engine(cfg)
-    httpd = create_http_server(cfg.host, cfg.port, engine, cors_origin=cfg.cors_origin)
+    httpd = create_http_server(
+        cfg.host,
+        cfg.port,
+        engine,
+        cors_origin=cfg.cors_origin,
+        default_max_tokens=cfg.default_max_tokens,
+        queue_size=cfg.queue_size,
+    )
     print(
         f"[hg4] Serving `{cfg.model}` on http://{cfg.host}:{cfg.port}/v1 "
         f"(slots={cfg.slots}, prefix_cache={cfg.prefix_cache}, gpu_resident={engine.gpu_resident})",
