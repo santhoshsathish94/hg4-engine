@@ -842,14 +842,21 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
     for (uint32_t il = 0; il < m->n_layer; ++il) {
         g.cur_layer = (int32_t)il;
         g.cur_dev   = g.layer_dev[il];
+        /* Ping-pong layer scratch: keep only residual x alive in first 64MB, reuse scratch above 64MB per layer */
+        if (g.cur_dev >= 0 && g.cur_dev < pool->n_be &&
+            is_gpu_backend(&pool->backends[g.cur_dev]) && g_arenas[g.cur_dev].cap >= (128u * 1024u * 1024u)) {
+            size_t x_off = (size_t)((uint8_t *)((hg4_gval_t *)x)->ptr - (uint8_t *)g_arenas[g.cur_dev].base);
+            size_t half = g_arenas[g.cur_dev].cap / 2u;
+            g_arenas[g.cur_dev].used = (x_off < half) ? half : 0u;
+        }
         x = ensure_dev(&g, (hg4_gval_t *)x, g.cur_dev);
         if (!x) {
-            free(g.ops); free(g.vals); free(g.layer_dev);
+            free(g.cell_idx); free(g.ops); free(g.vals); free(g.layer_dev);
             return -1;
         }
         x = arch->build_layer(&g, il, x);
         if (!x) {
-            free(g.ops); free(g.vals); free(g.layer_dev);
+            free(g.cell_idx); free(g.ops); free(g.vals); free(g.layer_dev);
             return -1;
         }
     }
