@@ -97,7 +97,35 @@ def test_v2_openai_http_and_sse_server(tmp_path: Path) -> None:
             assert r.status == 200
             raw_sse = r.read().decode("utf-8")
             assert "data: [DONE]" in raw_sse
+
+        # Verify 4 concurrent requests with shared system prompt hit seq_cp prefix cache & club together
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _send(idx: int) -> dict:
+            body = json.dumps({
+                "model": str(hg4_path),
+                "messages": [
+                    {"role": "system", "content": "shared-prefix"},
+                    {"role": "user", "content": f"q{idx}"},
+                ],
+                "max_tokens": 6,
+                "stream": False,
+            }).encode("utf-8")
+            rq = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                data=body,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(rq) as resp:
+                assert resp.status == 200
+                return json.loads(resp.read().decode("utf-8"))
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(_send, range(4)))
+        assert len(results) == 4
+        assert any(r["hg4_metrics"]["prefix_hit"] for r in results)
+        assert all(r["hg4_metrics"]["completion_tokens"] == 6 for r in results)
     finally:
         httpd.shutdown()
         httpd.server_close()
-        engine.session.close()
+        engine.close()

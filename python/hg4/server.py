@@ -7,6 +7,7 @@ import ctypes
 import hashlib
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -408,8 +409,34 @@ class UniversalEngineAdapter:
             }
 
 
+class _V2SlotReq:
+    """In-flight request tracked by HG4V2EngineAdapter's continuous multi-slot worker."""
+
+    def __init__(
+        self,
+        slot_id: int,
+        prompt_ids: list[int],
+        start_pos: int,
+        max_tokens: int,
+        prefix_hit: bool,
+    ) -> None:
+        self.slot_id = slot_id
+        self.prompt_ids = prompt_ids
+        self.start_pos = start_pos
+        self.max_tokens = max(1, int(max_tokens))
+        self.prefix_hit = prefix_hit
+        self.prefilled = False
+        self.next_tok = 0
+        self.pos = start_pos + len(prompt_ids)
+        self.gen_ids: list[int] = []
+        self.batch_max = 1
+        self.t_start = time.perf_counter_ns()
+        self.pf_ms = 0.0
+        self.q: "queue.Queue[dict[str, Any] | None]" = queue.Queue()
+
+
 class HG4V2EngineAdapter:
-    """Opt-in HG4 v2 Universal Runtime adapter implementing InferenceEngine."""
+    """Opt-in HG4 v2 Universal Runtime adapter with real continuous multi-slot clubbing + zero-copy seq_cp prefix cache."""
 
     def __init__(
         self,
@@ -422,12 +449,18 @@ class HG4V2EngineAdapter:
         kv_cap: int = 2048,
     ) -> None:
         self.model_id = model_id
-        self.slots = slots
+        self.slots = max(2, min(int(slots), 63))
         self.prefix_cache = prefix_cache
         self.gpu_resident = backend != "cpu"
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._free_slots: list[int] = list(range(1, self.slots))
+        self._pending: list[_V2SlotReq] = []
+        self._active: list[_V2SlotReq] = []
+        self._stopped = False
+        self._sys_hash = ""
+        self._sys_len = 0
         self.session = HG4V2Session(
-            hg4_file, backend=backend, devs=devs or [0], kv_cap=kv_cap, n_slots=slots
+            hg4_file, backend=backend, devs=devs or [0], kv_cap=kv_cap, n_slots=self.slots
         )
         self._tok = None
         tok_json = hg4_file.parent / "tokenizer.json"
@@ -438,6 +471,16 @@ class HG4V2EngineAdapter:
                 self._tok = Tokenizer.from_file(str(tok_json))
             except Exception:
                 self._tok = None
+        self._eos_ids = {128001, 128009, 2} if self.session.vocab_size > 256 else set()
+        self._worker = threading.Thread(target=self._batch_loop, daemon=True)
+        self._worker.start()
+
+    def close(self) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+        self._worker.join(timeout=2.0)
+        self.session.close()
 
     def _encode(self, text: str) -> list[int]:
         if self._tok is not None:
@@ -451,6 +494,139 @@ class HG4V2EngineAdapter:
             return str(self._tok.decode(ids))
         return "".join(chr(32 + (t % 95)) for t in ids)
 
+    def _prepare_prefix(self, msgs: list[dict[str, Any]], slot_id: int) -> tuple[list[int], int, bool]:
+        if self.prefix_cache and msgs and msgs[0].get("role") == "system":
+            sys_txt = f"system: {msgs[0].get('content', '')}\n"
+            sh = hashlib.sha256(sys_txt.encode("utf-8")).hexdigest()[:20]
+            sys_ids = self._encode(sys_txt)
+            if self._sys_hash != sh:
+                if self._sys_len > 0:
+                    self.session.seq_rm(0, 0, -1)
+                self.session.forward(
+                    sys_ids,
+                    list(range(len(sys_ids))),
+                    seq_masks=[1] * len(sys_ids),
+                    out_flags=[0] * (len(sys_ids) - 1) + [1],
+                )
+                self._sys_hash = sh
+                self._sys_len = len(sys_ids)
+                hit = False
+            else:
+                hit = True
+            self.session.seq_cp(0, slot_id, 0, self._sys_len)
+            rest = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in msgs[1:]) + "\nassistant:"
+            return self._encode(rest), self._sys_len, hit
+        full = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in msgs) + "\nassistant:"
+        return self._encode(full), 0, False
+
+    def _finish_req(self, r: _V2SlotReq) -> None:
+        self.session.seq_rm(r.slot_id, 0, -1)
+        tot_ms = (time.perf_counter_ns() - r.t_start) / 1e6
+        full_text = self._decode(r.gen_ids)
+        r.q.put(
+            {
+                "event": "done",
+                "text": full_text,
+                "meta": {
+                    "prompt_tokens": r.start_pos + len(r.prompt_ids),
+                    "completion_tokens": len(r.gen_ids),
+                    "prefill_ms": round(r.pf_ms, 2),
+                    "total_ms": round(tot_ms, 2),
+                    "prefix_hit": r.prefix_hit,
+                    "clubbed_batch_max": r.batch_max,
+                    "backend": "hg4_v2",
+                },
+            }
+        )
+        r.q.put(None)
+        with self._cond:
+            self._free_slots.append(r.slot_id)
+            self._cond.notify_all()
+
+    def _batch_loop(self) -> None:
+        vocab = self.session.vocab_size
+        while True:
+            with self._cond:
+                while not self._stopped and not self._pending and not self._active:
+                    self._cond.wait(timeout=0.05)
+                if self._stopped and not self._pending and not self._active:
+                    return
+                new_reqs = list(self._pending)
+                self._pending.clear()
+
+            # 1. Prefill newly arrived requests into their isolated slots
+            for r in new_reqs:
+                try:
+                    t0 = time.perf_counter_ns()
+                    n = len(r.prompt_ids)
+                    logits = self.session.forward(
+                        r.prompt_ids,
+                        list(range(r.start_pos, r.start_pos + n)),
+                        seq_masks=[1 << r.slot_id] * n,
+                        out_flags=[0] * (n - 1) + [1],
+                    )
+                    r.pf_ms = (time.perf_counter_ns() - t0) / 1e6
+                    r.next_tok = max(range(len(logits)), key=lambda i: logits[i])
+                    r.prefilled = True
+                    if r.next_tok in self._eos_ids:
+                        self._finish_req(r)
+                    else:
+                        r.gen_ids.append(r.next_tok)
+                        r.q.put({"event": "token", "text": self._decode([r.next_tok])})
+                        if len(r.gen_ids) >= r.max_tokens:
+                            self._finish_req(r)
+                        else:
+                            self._active.append(r)
+                except Exception as exc:
+                    r.q.put({"event": "error", "message": str(exc)})
+                    r.q.put(None)
+                    self.session.seq_rm(r.slot_id, 0, -1)
+                    with self._cond:
+                        self._free_slots.append(r.slot_id)
+                        self._cond.notify_all()
+
+            if not self._active:
+                continue
+
+            # 2. Club ALL active decoding slots into ONE single hg4_v2_forward() call!
+            batch_reqs = list(self._active)
+            B = len(batch_reqs)
+            toks = [r.next_tok for r in batch_reqs]
+            poss = [r.pos for r in batch_reqs]
+            msks = [1 << r.slot_id for r in batch_reqs]
+            outs = [1] * B
+            try:
+                all_logits = self.session.forward(toks, poss, seq_masks=msks, out_flags=outs)
+            except Exception as exc:
+                for r in batch_reqs:
+                    r.q.put({"event": "error", "message": str(exc)})
+                    r.q.put(None)
+                    self.session.seq_rm(r.slot_id, 0, -1)
+                self._active.clear()
+                with self._cond:
+                    for r in batch_reqs:
+                        self._free_slots.append(r.slot_id)
+                    self._cond.notify_all()
+                continue
+
+            still_active: list[_V2SlotReq] = []
+            for idx, r in enumerate(batch_reqs):
+                if B > r.batch_max:
+                    r.batch_max = B
+                r.pos += 1
+                row = all_logits[idx * vocab : (idx + 1) * vocab]
+                r.next_tok = max(range(len(row)), key=lambda i: row[i])
+                if r.next_tok in self._eos_ids:
+                    self._finish_req(r)
+                    continue
+                r.gen_ids.append(r.next_tok)
+                r.q.put({"event": "token", "text": self._decode([r.next_tok])})
+                if len(r.gen_ids) >= r.max_tokens:
+                    self._finish_req(r)
+                else:
+                    still_active.append(r)
+            self._active = still_active
+
     def complete_iter(
         self,
         messages: list[dict[str, Any]],
@@ -461,44 +637,24 @@ class HG4V2EngineAdapter:
     ) -> Iterator[dict[str, Any]]:
         del temperature
         msgs = _inject_tools_into_messages(messages, tools, tool_choice)
-        prompt = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in msgs) + "\nassistant:"
-        prompt_ids = self._encode(prompt)
-        n_prompt = len(prompt_ids)
-        gen_ids: list[int] = []
-        eos_ids = {128001, 128009, 2} if self.session.vocab_size > 256 else set()
+        with self._cond:
+            while not self._free_slots and not self._stopped:
+                self._cond.wait(timeout=0.05)
+            if self._stopped:
+                raise RuntimeError("HG4V2EngineAdapter is stopped")
+            slot_id = self._free_slots.pop(0)
+            prompt_ids, start_pos, hit = self._prepare_prefix(msgs, slot_id)
+            req = _V2SlotReq(slot_id, prompt_ids, start_pos, max_tokens, hit)
+            self._pending.append(req)
+            self._cond.notify_all()
 
-        with self._lock:
-            t0 = time.perf_counter_ns()
-            logits = self.session.forward(prompt_ids, list(range(n_prompt)))
-            pf_ms = (time.perf_counter_ns() - t0) / 1e6
-            next_tok = max(range(len(logits)), key=lambda i: logits[i])
-            pos = n_prompt
-            td0 = time.perf_counter_ns()
-            for step in range(max(1, int(max_tokens))):
-                if next_tok in eos_ids:
-                    break
-                gen_ids.append(next_tok)
-                piece = self._decode([next_tok])
-                yield {"event": "token", "text": piece}
-                if step + 1 >= int(max_tokens):
-                    break
-                logits = self.session.forward([next_tok], [pos])
-                next_tok = max(range(len(logits)), key=lambda i: logits[i])
-                pos += 1
-            dec_ms = (time.perf_counter_ns() - td0) / 1e6
-
-        full_text = self._decode(gen_ids)
-        yield {
-            "event": "done",
-            "text": full_text,
-            "meta": {
-                "prompt_tokens": n_prompt,
-                "completion_tokens": len(gen_ids),
-                "prefill_ms": round(pf_ms, 2),
-                "decode_ms": round(dec_ms, 2),
-                "backend": "hg4_v2",
-            },
-        }
+        while True:
+            ev = req.q.get()
+            if ev is None:
+                break
+            if ev.get("event") == "error":
+                raise RuntimeError(str(ev.get("message", "v2 forward error")))
+            yield ev
 
 
 class MemoryEngineWrapper:
