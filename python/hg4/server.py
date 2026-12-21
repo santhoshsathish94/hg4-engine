@@ -542,7 +542,7 @@ class _V2IndependentWorker:
         while True:
             # Drain available work items up to free slot capacity (non-blocking if already decoding)
             pulled: list[_V2WorkItem] = []
-            while self._free_slots:
+            while len(pulled) < len(self._free_slots):
                 try:
                     if not self._active and not pulled:
                         item = self.work_q.get(timeout=0.05)
