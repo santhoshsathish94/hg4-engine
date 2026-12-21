@@ -16,6 +16,13 @@ typedef struct {
     int      owned;
 } hg4_gval_t;
 
+typedef struct {
+    const int32_t  *q_pos;
+    const uint64_t *q_seq;
+    const int32_t  *cell_pos;
+    const uint64_t *cell_seq;
+} hg4_graph_slot_meta_t;
+
 struct hg4_gctx {
     const hg4_model_t *m;
     hg4_memory_pool_t *pool;
@@ -27,6 +34,9 @@ struct hg4_gctx {
     int                n_vals;
     int                cap_vals;
     int32_t           *layer_dev;
+    int32_t           *cell_idx;
+    int                use_slot_mask;
+    hg4_graph_slot_meta_t slot_meta_host;
     int32_t            cur_dev;
     int32_t            cur_layer;
     uint32_t           n_tok_bucket;
@@ -84,7 +94,13 @@ typedef struct {
     size_t used;
     void  *d_tok;
     void  *d_pos;
+    void  *d_cells;
+    void  *d_seq;
+    void  *d_cell_pos;
+    void  *d_cell_seq;
+    void  *d_smeta;
     size_t tok_cap;
+    size_t kv_meta_cap;
 } hg4_dev_arena_t;
 
 static hg4_dev_arena_t g_arenas[HG4_MAX_DEV];
@@ -330,6 +346,7 @@ void *hg4_g_attn(hg4_gctx *g, void *q_ptr, void *k_ptr, void *v_ptr, int il) {
 
     const void *k_cache_p = k->ptr;
     const void *v_cache_p = v->ptr;
+    const void *attn_meta = pos_p;
     int32_t kv_len        = (int32_t)(k->ne[1] > 0 ? k->ne[1] : 1);
     int32_t dyn_pos       = 0;
 
@@ -337,19 +354,29 @@ void *hg4_g_attn(hg4_gctx *g, void *q_ptr, void *k_ptr, void *v_ptr, int il) {
         size_t layer_floats = (size_t)g->pool->kv_cap * (size_t)kv_dim;
         float *kl = (float *)g->pool->k[g->cur_dev] + (size_t)il * layer_floats;
         float *vl = (float *)g->pool->v[g->cur_dev] + (size_t)il * layer_floats;
+        const hg4_backend_t *be = (g->pool->backends && g->cur_dev >= 0 && g->cur_dev < g->pool->n_be)
+                                      ? &g->pool->backends[g->cur_dev]
+                                      : NULL;
+        const void *scatter_idx = pos_p;
+        if (g->use_slot_mask && g->cell_idx) {
+            scatter_idx = is_gpu_backend(be) ? g_arenas[g->cur_dev].d_cells : (const void *)g->cell_idx;
+            attn_meta   = is_gpu_backend(be) ? g_arenas[g->cur_dev].d_smeta : (const void *)&g->slot_meta_host;
+            dyn_pos     = 2;
+        } else {
+            dyn_pos     = 1;
+        }
 
         hg4_op_desc_t *ck = push_op(g, HG4_OP_COPY, g->cur_dev);
         hg4_op_desc_t *cv = push_op(g, HG4_OP_COPY, g->cur_dev);
         if (!ck || !cv) return NULL;
-        ck->dst = kl; ck->src[0] = k->ptr; ck->src[1] = pos_p;
+        ck->dst = kl; ck->src[0] = k->ptr; ck->src[1] = scatter_idx;
         ck->ne[0] = kv_dim; ck->ne[1] = k->ne[1]; ck->ne[2] = g->pool->kv_cap; ck->ip[3] = 1;
-        cv->dst = vl; cv->src[0] = v->ptr; cv->src[1] = pos_p;
+        cv->dst = vl; cv->src[0] = v->ptr; cv->src[1] = scatter_idx;
         cv->ne[0] = kv_dim; cv->ne[1] = v->ne[1]; cv->ne[2] = g->pool->kv_cap; cv->ip[3] = 1;
 
         k_cache_p = kl;
         v_cache_p = vl;
         kv_len    = (int32_t)g->pool->kv_cap;
-        dyn_pos   = 1;
     }
 
     hg4_gval_t *out = alloc_val(g, g->cur_dev, q->ne[0], q->ne[1], q->ne[2], q->ne[3], q->dtype);
@@ -360,7 +387,7 @@ void *hg4_g_attn(hg4_gctx *g, void *q_ptr, void *k_ptr, void *v_ptr, int il) {
     op->src[0] = q->ptr;
     op->src[1] = k_cache_p;
     op->src[2] = v_cache_p;
-    op->src[3] = pos_p;
+    op->src[3] = attn_meta;
     op->ne[0]  = ahd;
     op->ne[1]  = n_head;
     op->ne[2]  = n_head_kv;
@@ -639,7 +666,59 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
 
     assign_layer_devices(m, pool->n_be, g.layer_dev);
 
-    /* Reset per-device GPU arenas and upload batch tok/pos into persistent device buffers */
+    /* Detect multi-slot KV isolation mode (any non-slot0 seq_mask or existing multi-slot pool state) */
+    int multi_slot = 0;
+    if (b->seq_mask && pool->cell_seq && pool->cell_pos && pool->kv_cap > 0) {
+        for (uint32_t i = 0; i < b->n; ++i) {
+            if (b->seq_mask[i] != 0ULL && b->seq_mask[i] != 1ULL) { multi_slot = 1; break; }
+        }
+        if (!multi_slot && pool->kv_used > 0) {
+            for (uint32_t c = 0; c < pool->kv_cap; ++c) {
+                if (pool->cell_seq[c] != 0ULL && pool->cell_seq[c] != 1ULL) { multi_slot = 1; break; }
+            }
+        }
+    }
+    if (multi_slot && b->n > 0) {
+        g.cell_idx = (int32_t *)malloc((size_t)b->n * sizeof(int32_t));
+        if (!g.cell_idx) {
+            free(g.ops); free(g.vals); free(g.layer_dev);
+            return -1;
+        }
+        for (uint32_t i = 0; i < b->n; ++i) {
+            int32_t found_c = -1;
+            int32_t want_p = b->pos ? b->pos[i] : 0;
+            uint64_t want_s = b->seq_mask[i];
+            for (uint32_t c = 0; c < pool->kv_cap; ++c) {
+                if (pool->cell_seq[c] == want_s && pool->cell_pos[c] == want_p) {
+                    found_c = (int32_t)c;
+                    break;
+                }
+            }
+            if (found_c < 0) {
+                for (uint32_t c = 0; c < pool->kv_cap; ++c) {
+                    if (pool->cell_seq[c] == 0ULL) {
+                        pool->cell_seq[c] = want_s;
+                        pool->cell_pos[c] = want_p;
+                        pool->kv_used++;
+                        found_c = (int32_t)c;
+                        break;
+                    }
+                }
+            }
+            if (found_c < 0) {
+                free(g.cell_idx); free(g.ops); free(g.vals); free(g.layer_dev);
+                return -1;
+            }
+            g.cell_idx[i] = found_c;
+        }
+        g.use_slot_mask = 1;
+        g.slot_meta_host.q_pos    = b->pos;
+        g.slot_meta_host.q_seq    = b->seq_mask;
+        g.slot_meta_host.cell_pos = pool->cell_pos;
+        g.slot_meta_host.cell_seq = pool->cell_seq;
+    }
+
+    /* Reset per-device GPU arenas and upload batch tok/pos (+ slot metadata) into persistent device buffers */
     for (int d = 0; d < pool->n_be; ++d) {
         g_arenas[d].used = 0;
         const hg4_backend_t *be = &pool->backends[d];
@@ -647,11 +726,15 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
             size_t need_i32 = (size_t)g.n_tok_bucket * sizeof(int32_t);
             if (need_i32 < 256u) need_i32 = 256u;
             if (need_i32 > g_arenas[d].tok_cap) {
-                if (g_arenas[d].d_tok) be->i->free_buf(be->ctx, g_arenas[d].d_tok);
-                if (g_arenas[d].d_pos) be->i->free_buf(be->ctx, g_arenas[d].d_pos);
+                if (g_arenas[d].d_tok)   be->i->free_buf(be->ctx, g_arenas[d].d_tok);
+                if (g_arenas[d].d_pos)   be->i->free_buf(be->ctx, g_arenas[d].d_pos);
+                if (g_arenas[d].d_cells) be->i->free_buf(be->ctx, g_arenas[d].d_cells);
+                if (g_arenas[d].d_seq)   be->i->free_buf(be->ctx, g_arenas[d].d_seq);
                 size_t cap = need_i32 < 4096u ? 4096u : need_i32;
-                g_arenas[d].d_tok = be->i->alloc_buf(be->ctx, cap, 64u, 0);
-                g_arenas[d].d_pos = be->i->alloc_buf(be->ctx, cap, 64u, 0);
+                g_arenas[d].d_tok   = be->i->alloc_buf(be->ctx, cap, 64u, 0);
+                g_arenas[d].d_pos   = be->i->alloc_buf(be->ctx, cap, 64u, 0);
+                g_arenas[d].d_cells = be->i->alloc_buf(be->ctx, cap, 64u, 0);
+                g_arenas[d].d_seq   = be->i->alloc_buf(be->ctx, cap * 2u, 64u, 0);
                 g_arenas[d].tok_cap = (g_arenas[d].d_tok && g_arenas[d].d_pos) ? cap : 0;
             }
             if (b->tok && b->n > 0 && g_arenas[d].d_tok) {
@@ -659,6 +742,27 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
             }
             if (b->pos && b->n > 0 && g_arenas[d].d_pos) {
                 be->i->copy_async(be->ctx, g_arenas[d].d_pos, b->pos, (size_t)b->n * sizeof(int32_t), HG4_CPY_H2D, 0);
+            }
+            if (g.use_slot_mask && b->n > 0) {
+                if (pool->kv_cap > g_arenas[d].kv_meta_cap) {
+                    if (g_arenas[d].d_cell_pos) be->i->free_buf(be->ctx, g_arenas[d].d_cell_pos);
+                    if (g_arenas[d].d_cell_seq) be->i->free_buf(be->ctx, g_arenas[d].d_cell_seq);
+                    if (!g_arenas[d].d_smeta)   g_arenas[d].d_smeta = be->i->alloc_buf(be->ctx, sizeof(hg4_graph_slot_meta_t), 64u, 0);
+                    g_arenas[d].d_cell_pos = be->i->alloc_buf(be->ctx, (size_t)pool->kv_cap * sizeof(int32_t), 64u, 0);
+                    g_arenas[d].d_cell_seq = be->i->alloc_buf(be->ctx, (size_t)pool->kv_cap * sizeof(uint64_t), 64u, 0);
+                    g_arenas[d].kv_meta_cap = pool->kv_cap;
+                }
+                be->i->copy_async(be->ctx, g_arenas[d].d_cells, g.cell_idx, (size_t)b->n * sizeof(int32_t), HG4_CPY_H2D, 0);
+                be->i->copy_async(be->ctx, g_arenas[d].d_seq, b->seq_mask, (size_t)b->n * sizeof(uint64_t), HG4_CPY_H2D, 0);
+                be->i->copy_async(be->ctx, g_arenas[d].d_cell_pos, pool->cell_pos, (size_t)pool->kv_cap * sizeof(int32_t), HG4_CPY_H2D, 0);
+                be->i->copy_async(be->ctx, g_arenas[d].d_cell_seq, pool->cell_seq, (size_t)pool->kv_cap * sizeof(uint64_t), HG4_CPY_H2D, 0);
+                hg4_graph_slot_meta_t dmeta = {
+                    (const int32_t *)g_arenas[d].d_pos,
+                    (const uint64_t *)g_arenas[d].d_seq,
+                    (const int32_t *)g_arenas[d].d_cell_pos,
+                    (const uint64_t *)g_arenas[d].d_cell_seq,
+                };
+                be->i->copy_async(be->ctx, g_arenas[d].d_smeta, &dmeta, sizeof(dmeta), HG4_CPY_H2D, 0);
             }
         }
     }
@@ -776,6 +880,7 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
                 pool->backends[d].i->free_buf(pool->backends[d].ctx, g.vals[vi].ptr);
         }
     }
+    free(g.cell_idx);
     free(g.ops);
     free(g.vals);
     free(g.layer_dev);

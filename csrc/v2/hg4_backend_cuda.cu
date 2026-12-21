@@ -800,8 +800,15 @@ __global__ void cuda_rope_kernel(float *dst, const float *src, const int32_t *po
     }
 }
 
+typedef struct {
+    const int32_t  *q_pos;
+    const uint64_t *q_seq;
+    const int32_t  *cell_pos;
+    const uint64_t *cell_seq;
+} hg4_cuda_slot_meta_t;
+
 __global__ void cuda_attn_paged_kernel(float *dst, const float *q, const float *k_cache,
-                                       const float *v_cache, const int32_t *q_pos,
+                                       const float *v_cache, const void *q_meta,
                                        int64_t head_dim, int64_t n_head, int64_t n_head_kv,
                                        int64_t M, int32_t kv_len, int32_t q_pos_offset, float scale,
                                        int32_t dynamic_pos) {
@@ -813,8 +820,11 @@ __global__ void cuda_attn_paged_kernel(float *dst, const float *q, const float *
     int64_t h_kv = h / gqa_group;
     const float *qh = q + (m * n_head + h) * head_dim;
     float *oh = dst + (m * n_head + h) * head_dim;
-    int32_t cur_pos = q_pos ? q_pos[m] : (q_pos_offset + (int32_t)m);
-    int32_t t_end = dynamic_pos ? (cur_pos + 1 < kv_len ? cur_pos + 1 : kv_len) : kv_len;
+    const hg4_cuda_slot_meta_t *smeta = (dynamic_pos == 2) ? (const hg4_cuda_slot_meta_t *)q_meta : NULL;
+    const int32_t *q_pos = (dynamic_pos == 2) ? NULL : (const int32_t *)q_meta;
+    int32_t cur_pos = smeta ? smeta->q_pos[m] : (q_pos ? q_pos[m] : (q_pos_offset + (int32_t)m));
+    uint64_t cur_seq = smeta ? smeta->q_seq[m] : 0ULL;
+    int32_t t_end = (dynamic_pos == 1) ? (cur_pos + 1 < kv_len ? cur_pos + 1 : kv_len) : kv_len;
 
     for (int64_t d = threadIdx.x; d < head_dim; d += blockDim.x) oh[d] = 0.0f;
     __syncthreads();
@@ -824,7 +834,12 @@ __global__ void cuda_attn_paged_kernel(float *dst, const float *q, const float *
     float sum_exp = 0.0f;
 
     for (int32_t t = 0; t < t_end; ++t) {
-        if (t > cur_pos) continue;
+        if (smeta) {
+            if ((smeta->cell_seq[t] & cur_seq) == 0ULL) continue;
+            if (smeta->cell_pos[t] < 0 || smeta->cell_pos[t] > cur_pos) continue;
+        } else {
+            if (t > cur_pos) continue;
+        }
         const float *kh = k_cache + ((int64_t)t * n_head_kv + h_kv) * head_dim;
         const float *vh = v_cache + ((int64_t)t * n_head_kv + h_kv) * head_dim;
 
@@ -1087,7 +1102,7 @@ static int cuda_dispatch_op(void *ctx, const hg4_op_desc_t *op, int stream) {
             dim3 grid((unsigned int)n_head, (unsigned int)M, 1);
             cuda_attn_paged_kernel<<<grid, 256, 0, s>>>(
                 (float *)op->dst, (const float *)op->src[0], (const float *)op->src[1],
-                (const float *)op->src[2], (const int32_t *)op->src[3],
+                (const float *)op->src[2], op->src[3],
                 head_dim, n_head, n_head_kv, M, kv_len, q_pos_offset, scale, op->ip[3]);
             break;
         }
