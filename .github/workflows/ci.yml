@@ -38,7 +38,7 @@ jobs:
         run: make test-v2 PYTHON=python
 
       - name: Run pytest suite
-        run: pytest tests/test_hg4_cli.py tests/test_memory_addon.py -v
+        run: pytest tests/test_hg4_cli.py tests/test_memory_addon.py tests/test_v2_python.py -v
 
       - name: Syntax-check benchmark script and HG4F packer
         run: |

@@ -23,12 +23,14 @@ V2_SRCS  := $(V2_DIR)/hg4_format.c \
             $(V2_DIR)/hg4_backend_cpu.c \
             $(V2_DIR)/hg4_pool.c \
             $(V2_DIR)/hg4_graph.c \
-            $(V2_DIR)/arch/llama.c
+            $(V2_DIR)/arch/llama.c \
+            $(V2_DIR)/hg4_v2_api.c
 V2_OBJS  := $(BUILD_DIR)/v2_hg4_format.o \
             $(BUILD_DIR)/v2_hg4_backend_cpu.o \
             $(BUILD_DIR)/v2_hg4_pool.o \
             $(BUILD_DIR)/v2_hg4_graph.o \
-            $(BUILD_DIR)/v2_arch_llama.o
+            $(BUILD_DIR)/v2_arch_llama.o \
+            $(BUILD_DIR)/v2_hg4_v2_api.o
 
 PYTHON   ?= python3
 
@@ -68,6 +70,9 @@ $(BUILD_DIR)/v2_hg4_graph.o: $(V2_DIR)/hg4_graph.c $(V2_DIR)/hg4_graph.h | $(BUI
 	$(CC) $(V2_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/v2_arch_llama.o: $(V2_DIR)/arch/llama.c $(V2_DIR)/hg4_graph.h | $(BUILD_DIR)
+	$(CC) $(V2_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/v2_hg4_v2_api.o: $(V2_DIR)/hg4_v2_api.c $(V2_DIR)/hg4_graph.h | $(BUILD_DIR)
 	$(CC) $(V2_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/libhg4_v2_cpu.so: $(V2_OBJS) | $(BUILD_DIR)

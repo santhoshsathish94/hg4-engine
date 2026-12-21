@@ -15,6 +15,8 @@ LIBRARY_NAMES: tuple[str, ...] = (
     "libuniversal_hg4_engine.so",
     "libhg4_fast_packer.so",
     "libhg_cuda_accel.so",
+    "libhg4_v2.so",
+    "libhg4_v2_cpu.so",
 )
 
 SUPPORTED_ARCHITECTURES: tuple[str, ...] = (
@@ -260,6 +262,132 @@ def load_cuda_accel() -> ctypes.CDLL | None:
         return None
     _sync_cuda_hook_env(path)
     return ctypes.CDLL(str(path))
+
+
+def load_v2_engine(prefer_cuda: bool = True) -> ctypes.CDLL:
+    """Load `libhg4_v2.so` (CUDA+CPU) or `libhg4_v2_cpu.so` (CPU-only) with ctypes signatures."""
+    names = ("libhg4_v2.so", "libhg4_v2_cpu.so") if prefer_cuda else ("libhg4_v2_cpu.so", "libhg4_v2.so")
+    lib = None
+    for name in names:
+        p = find_library(name)
+        if p is not None:
+            lib = ctypes.CDLL(str(p))
+            break
+    if lib is None:
+        searched = ", ".join(str(d) for d in _search_dirs())
+        raise FileNotFoundError(f"Could not find libhg4_v2(.so|_cpu.so). Searched: {searched}. Run `make v2` or `make v2-cuda`.")
+
+    lib.hg4_v2_open.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.hg4_v2_open.restype = ctypes.c_void_p
+
+    lib.hg4_v2_close.argtypes = [ctypes.c_void_p]
+    lib.hg4_v2_close.restype = None
+
+    lib.hg4_v2_vocab_size.argtypes = [ctypes.c_void_p]
+    lib.hg4_v2_vocab_size.restype = ctypes.c_int
+
+    lib.hg4_v2_n_layers.argtypes = [ctypes.c_void_p]
+    lib.hg4_v2_n_layers.restype = ctypes.c_int
+
+    lib.hg4_v2_forward.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.hg4_v2_forward.restype = ctypes.c_int
+
+    lib.hg4_v2_seq_cp.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int32, ctypes.c_int32]
+    lib.hg4_v2_seq_cp.restype = None
+
+    lib.hg4_v2_seq_rm.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, ctypes.c_int32]
+    lib.hg4_v2_seq_rm.restype = None
+    return lib
+
+
+class HG4V2Session:
+    """Safe Python wrapper over an opaque `hg4_v2_session_t *` handle."""
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        backend: str = "cpu",
+        devs: list[int] | None = None,
+        kv_cap: int = 2048,
+        n_slots: int = 16,
+    ) -> None:
+        self._lib = load_v2_engine(prefer_cuda=(backend != "cpu"))
+        dev_list = devs if devs is not None else [0]
+        c_devs = (ctypes.c_int * len(dev_list))(*dev_list)
+        handle = self._lib.hg4_v2_open(
+            str(model_path).encode("utf-8"),
+            backend.encode("utf-8"),
+            c_devs,
+            len(dev_list),
+            int(kv_cap),
+            int(n_slots),
+        )
+        if not handle:
+            raise RuntimeError(f"hg4_v2_open failed for {model_path} on backend={backend} devs={dev_list}")
+        self._handle: int | None = int(handle)
+        self.vocab_size: int = int(self._lib.hg4_v2_vocab_size(self._handle))
+        self.n_layers: int = int(self._lib.hg4_v2_n_layers(self._handle))
+
+    def forward(
+        self,
+        tokens: list[int],
+        positions: list[int],
+        seq_masks: list[int] | None = None,
+        out_flags: list[int] | None = None,
+    ) -> list[float]:
+        if not self._handle:
+            raise RuntimeError("HG4V2Session is closed")
+        n = len(tokens)
+        if len(positions) != n or n == 0:
+            raise ValueError("tokens and positions must be non-empty and equal length")
+        masks = seq_masks if seq_masks is not None else [1] * n
+        flags = out_flags if out_flags is not None else ([0] * (n - 1) + [1])
+        n_out = sum(1 for f in flags if f)
+
+        c_tok = (ctypes.c_int32 * n)(*tokens)
+        c_pos = (ctypes.c_int32 * n)(*positions)
+        c_msk = (ctypes.c_uint64 * n)(*masks)
+        c_out = (ctypes.c_uint8 * n)(*flags)
+        c_log = (ctypes.c_float * (max(1, n_out) * self.vocab_size))()
+
+        rc = int(self._lib.hg4_v2_forward(self._handle, c_tok, c_pos, c_msk, c_out, n, c_log))
+        if rc != 0:
+            raise RuntimeError(f"hg4_v2_forward failed with rc={rc}")
+        return list(c_log)
+
+    def seq_cp(self, src: int, dst: int, p0: int, p1: int) -> None:
+        if self._handle:
+            self._lib.hg4_v2_seq_cp(self._handle, int(src), int(dst), int(p0), int(p1))
+
+    def seq_rm(self, seq: int, p0: int, p1: int) -> None:
+        if self._handle:
+            self._lib.hg4_v2_seq_rm(self._handle, int(seq), int(p0), int(p1))
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.hg4_v2_close(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "HG4V2Session":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
 
 def detect_hardware() -> dict[str, Any]:
