@@ -175,7 +175,7 @@ def write_tiny_qwen4(dst: str) -> None:
     w.add_kv("general.name", "tiny-qwen4-hybrid-moe")
     w.add_kv("hg4.group_size", 16, KVType.U32)
     w.add_kv("hg4.hadamard", "wht")
-    w.add_kv("hg4.layer_types", [3, 0], KVType.ARR, KVType.U8)  # 3=HG4_LYR_GDN, 0=HG4_LYR_ATTN
+    w.add_kv("qwen4.layer_types", [3, 0], KVType.ARR, KVType.U8)  # 3=HG4_LYR_GDN, 0=HG4_LYR_ATTN
     w.add_kv("qwen4.block_count", 2, KVType.U32)
     w.add_kv("qwen4.embedding_length", 64, KVType.U32)
     w.add_kv("qwen4.attention.head_count", 4, KVType.U32)
