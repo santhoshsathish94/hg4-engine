@@ -182,6 +182,9 @@ typedef struct work_item {
     int               worker_id;
     int               done;
     int               err;
+    int               stream_fd;       /* >= 0 for real-time tsock:// streaming */
+    uint32_t          stream_req_id;
+    pthread_mutex_t  *stream_fd_mu;
     pthread_mutex_t   mu;
     pthread_cond_t    cv;
     struct work_item *next;
@@ -247,9 +250,20 @@ static int is_eos(const srv_cfg_t *cfg, int32_t tok) {
     return 0;
 }
 
+static void send_all(int fd, const char *buf, size_t n);
+
+static void emit_stream_tok(work_item_t *it, int32_t tok) {
+    if (it->stream_fd < 0) return;
+    int32_t pkt[2] = { (int32_t)it->stream_req_id, tok };
+    if (it->stream_fd_mu) pthread_mutex_lock(it->stream_fd_mu);
+    send_all(it->stream_fd, (const char *)pkt, sizeof(pkt));
+    if (it->stream_fd_mu) pthread_mutex_unlock(it->stream_fd_mu);
+}
+
 static void finish_slot(worker_ctx_t *w, active_slot_t *s, int err) {
     hg4_v2_seq_rm(w->sess, s->slot_id, 0, -1);
     work_item_t *it = s->item;
+    emit_stream_tok(it, -1); /* EOS sentinel for streaming tsock:// clients */
     pthread_mutex_lock(&it->mu);
     it->batch_max = s->batch_max;
     it->worker_id = w->worker_id;
@@ -332,6 +346,7 @@ static void *worker_main(void *arg) {
                         free_slots[n_free++] = st.slot_id;
                     } else {
                         st.item->out_ids[st.item->n_out++] = st.next_tok;
+                        emit_stream_tok(st.item, st.next_tok);
                         int hit_cap = (st.item->max_tokens > 0 && st.item->n_out >= st.item->max_tokens) || (st.pos >= c->kv_cap);
                         if (hit_cap) {
                             finish_slot(w, &st, 0);
@@ -374,6 +389,7 @@ static void *worker_main(void *arg) {
                 continue;
             }
             s->item->out_ids[s->item->n_out++] = s->next_tok;
+            emit_stream_tok(s->item, s->next_tok);
             int hit_cap = (s->item->max_tokens > 0 && s->item->n_out >= s->item->max_tokens) || (s->pos >= c->kv_cap);
             if (hit_cap) {
                 finish_slot(w, s, 0);
@@ -414,8 +430,9 @@ static int recv_exact(int fd, void *buf, size_t n) {
 }
 
 /* Native binary tsock:// handler — persistent connection, zero HTTP, zero JSON!
- * Request:  [uint32 magic=0x4B4F5448 | uint32 req_id | uint32 max_tokens | uint32 n_prompt | int32 prompt_ids[n_prompt]]
- * Response: [uint32 req_id | uint32 n_out | int32 token_ids[n_out]] */
+ * Request:  [uint32 magic | uint32 req_id | uint32 max_tokens | uint32 n_prompt | int32 prompt_ids[n_prompt]]
+ *   - magic = 0x4B4F5448 ("HTOK"): batch reply [uint32 req_id | uint32 n_out | int32 token_ids[n_out]]
+ *   - magic = 0x534F5448 ("HOTS"): live streaming [uint32 req_id | int32 token_id] per token, ending with token_id=-1 */
 static void *tsock_conn_main(void *arg) {
     conn_ctx_t *cc = (conn_ctx_t *)arg;
     int fd = cc->fd;
@@ -423,9 +440,15 @@ static void *tsock_conn_main(void *arg) {
     work_queue_t *wq = cc->wq;
     free(cc);
 
+    pthread_mutex_t fd_mu;
+    pthread_mutex_init(&fd_mu, NULL);
+
     uint32_t hdr[4];
     while (!g_stop && recv_exact(fd, hdr, sizeof(hdr)) == 0) {
-        if (hdr[0] != 0x4B4F5448u) break; /* "HTOK" */
+        int streaming = 0;
+        if (hdr[0] == 0x534F5448u) streaming = 1;       /* "HOTS" live stream */
+        else if (hdr[0] != 0x4B4F5448u) break;          /* "HTOK" batch */
+
         uint32_t req_id   = hdr[1];
         int max_tok       = (hdr[2] > 0) ? (int)hdr[2] : cfg->default_max_tokens;
         uint32_t n_prompt = hdr[3];
@@ -438,11 +461,14 @@ static void *tsock_conn_main(void *arg) {
         }
         int out_cap = (max_tok > 0 && max_tok < cfg->kv_cap) ? max_tok : cfg->kv_cap;
         work_item_t *it = (work_item_t *)calloc(1, sizeof(work_item_t));
-        it->prompt_ids = pids;
-        it->n_prompt   = (int)n_prompt;
-        it->max_tokens = max_tok;
-        it->t_enq      = now_ms();
-        it->out_ids    = (int32_t *)malloc((size_t)out_cap * sizeof(int32_t));
+        it->prompt_ids    = pids;
+        it->n_prompt      = (int)n_prompt;
+        it->max_tokens    = max_tok;
+        it->t_enq         = now_ms();
+        it->out_ids       = (int32_t *)malloc((size_t)out_cap * sizeof(int32_t));
+        it->stream_fd     = streaming ? fd : -1;
+        it->stream_req_id = req_id;
+        it->stream_fd_mu  = streaming ? &fd_mu : NULL;
         pthread_mutex_init(&it->mu, NULL);
         pthread_cond_init(&it->cv, NULL);
 
@@ -452,10 +478,12 @@ static void *tsock_conn_main(void *arg) {
         while (!it->done && !g_stop) pthread_cond_wait(&it->cv, &it->mu);
         pthread_mutex_unlock(&it->mu);
 
-        uint32_t rhdr[2] = { req_id, (uint32_t)(it->err ? 0 : it->n_out) };
-        send_all(fd, (const char *)rhdr, sizeof(rhdr));
-        if (!it->err && it->n_out > 0) {
-            send_all(fd, (const char *)it->out_ids, (size_t)it->n_out * sizeof(int32_t));
+        if (!streaming) {
+            uint32_t rhdr[2] = { req_id, (uint32_t)(it->err ? 0 : it->n_out) };
+            send_all(fd, (const char *)rhdr, sizeof(rhdr));
+            if (!it->err && it->n_out > 0) {
+                send_all(fd, (const char *)it->out_ids, (size_t)it->n_out * sizeof(int32_t));
+            }
         }
 
         pthread_cond_destroy(&it->cv);
@@ -464,6 +492,7 @@ static void *tsock_conn_main(void *arg) {
         free(it);
         free(pids);
     }
+    pthread_mutex_destroy(&fd_mu);
     close(fd);
     return NULL;
 }
@@ -566,6 +595,7 @@ static void *conn_main(void *arg) {
     it->max_tokens = max_tok;
     it->t_enq      = now_ms();
     it->out_ids    = (int32_t *)malloc((size_t)out_cap * sizeof(int32_t));
+    it->stream_fd  = -1;
     pthread_mutex_init(&it->mu, NULL);
     pthread_cond_init(&it->cv, NULL);
 
