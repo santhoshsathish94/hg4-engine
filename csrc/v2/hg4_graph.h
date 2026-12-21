@@ -13,6 +13,7 @@ typedef struct {
     void *(*build_layer)(hg4_gctx *g, uint32_t il, void *x);
 } hg4_arch_t;
 
+const hg4_model_t *hg4_g_model(const hg4_gctx *g);
 void *hg4_g_norm(hg4_gctx *g, void *x, const hg4_tensor_t *w, float eps);
 void *hg4_g_linear(hg4_gctx *g, void *x, const hg4_tensor_t *w, const hg4_tensor_t *b);
 void *hg4_g_rope(hg4_gctx *g, void *x, int il);

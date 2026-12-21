@@ -41,7 +41,32 @@ int main(void) {
 
     /* Verify zero-copy prefix share across 4 concurrent slots */
     for (int s = 1; s < 4; s++) hg4_pool_seq_cp(&pool, 0, s, 0, 2);
-    printf("PASS: INTEGRATED HG4 v2 E2E (HG4F -> Pool -> Llama Graph -> CPU Backend, finite logits, 4-slot seq_cp)\n");
+
+    /* Verify two independent models run interleaved in the same process (no static global arch state) */
+    hg4_model_t m2;
+    assert(hg4_model_open("build/full_tiny.hg4", &m2) == 0);
+    hg4_memory_pool_t pool2;
+    assert(hg4_pool_init(&pool2, &m2, 64, 4, &be, 1) == 0);
+    float *logits2 = calloc((size_t)vocab, sizeof(float));
+    assert(logits2 != NULL);
+    assert(hg4_forward(&m2, &pool2, &b, logits2) == 0);
+    for (int64_t i = 0; i < vocab; i++) {
+        assert(isfinite(logits2[i]));
+        assert(fabsf(logits[i] - logits2[i]) < 1e-5f);
+    }
+    /* Interleave back to m1 to prove zero cross-model state corruption */
+    float *logits1b = calloc((size_t)vocab, sizeof(float));
+    assert(logits1b != NULL);
+    assert(hg4_forward(&m, &pool, &b, logits1b) == 0);
+    for (int64_t i = 0; i < vocab; i++) {
+        assert(fabsf(logits[i] - logits1b[i]) < 1e-5f);
+    }
+    free(logits1b);
+    free(logits2);
+    hg4_pool_free(&pool2);
+    hg4_model_close(&m2);
+
+    printf("PASS: INTEGRATED HG4 v2 E2E (HG4F -> Pool -> Llama Graph -> CPU Backend, finite logits, 4-slot seq_cp, 2-model interleaved)\n");
 
     free(logits);
     hg4_pool_free(&pool);

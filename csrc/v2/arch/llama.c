@@ -9,18 +9,8 @@ static const hg4_tensor_t *wt(const hg4_model_t *m, uint32_t il, const char *suf
     return hg4_model_tensor(m, name);
 }
 
-/* Note: hg4_arch_t.build_layer receives (hg4_gctx *g, uint32_t il, void *x).
- * To look up layer tensors without exposing hg4_gctx internals, llama_load caches
- * the active model pointer, or we can pass NULL-safe tensor lookups.
- * Wait: in C11, llama_load(m) is called on model load; let's store m in g_llama_model
- * or look up via a small static array? Better: hg4_gctx's first member is `const hg4_model_t *m`!
- * Wait: let's NOT rely on struct layout punning! Let's store `static const hg4_model_t *g_llama_m`
- * set in `llama_load(m)`, AND also allow `llama_set_model` if needed. */
-static const hg4_model_t *g_llama_m = NULL;
-
 static int llama_load(hg4_model_t *m) {
     if (!m) return -1;
-    g_llama_m = m;
 
     if (!hg4_model_tensor(m, "token_embd.weight")) return -1;
     if (!hg4_model_tensor(m, "output_norm.weight")) return -1;
@@ -43,7 +33,7 @@ static int llama_load(hg4_model_t *m) {
 }
 
 static void *llama_build_layer(hg4_gctx *g, uint32_t il, void *x) {
-    const hg4_model_t *m = g_llama_m;
+    const hg4_model_t *m = hg4_g_model(g);
     float eps = (m && m->norm_eps > 0.0f) ? m->norm_eps : 1e-5f;
 
     const hg4_tensor_t *attn_norm = m ? wt(m, il, "attn_norm.weight") : NULL;

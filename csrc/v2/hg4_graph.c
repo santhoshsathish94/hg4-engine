@@ -230,6 +230,10 @@ static hg4_gval_t *ensure_dev(hg4_gctx *g, hg4_gval_t *v, int32_t target_dev) {
     return dst;
 }
 
+const hg4_model_t *hg4_g_model(const hg4_gctx *g) {
+    return g ? g->m : NULL;
+}
+
 void *hg4_g_norm(hg4_gctx *g, void *x_ptr, const hg4_tensor_t *w, float eps) {
     if (!g || !x_ptr) return NULL;
     hg4_gval_t *x = ensure_dev(g, (hg4_gval_t *)x_ptr, g->cur_dev);
@@ -587,10 +591,15 @@ int hg4_forward(const hg4_model_t *m, hg4_memory_pool_t *pool, const hg4_batch_t
     const hg4_arch_t *arch = hg4_find_arch(m->arch);
     if (!arch || !arch->build_layer) return -1;
     if (arch->load) {
-        static const hg4_model_t *s_loaded_m = NULL;
-        if (s_loaded_m != m) {
+        static const hg4_model_t *s_loaded[64];
+        static int s_loaded_n = 0;
+        int seen = 0;
+        for (int i = 0; i < s_loaded_n; ++i) {
+            if (s_loaded[i] == m) { seen = 1; break; }
+        }
+        if (!seen) {
             if (arch->load((hg4_model_t *)m) != 0) return -1;
-            s_loaded_m = m;
+            if (s_loaded_n < 64) s_loaded[s_loaded_n++] = m;
         }
     }
 
