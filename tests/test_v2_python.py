@@ -41,3 +41,62 @@ def test_v2_python_session_two_models_interleaved(tmp_path: Path) -> None:
         # Zero-copy prefix share & cleanup
         s1.seq_cp(0, 1, 0, 2)
         s1.seq_rm(1, 0, 2)
+
+
+@pytest.mark.skipif(not _has_v2_lib(), reason="libhg4_v2(_cpu).so not built on this platform")
+def test_v2_openai_http_and_sse_server(tmp_path: Path) -> None:
+    import json
+    import threading
+    import urllib.request
+
+    from hg4.server import HG4ServerConfig, create_http_server, load_engine
+
+    hg4_path = tmp_path / "tiny_e2e.hg4"
+    write_tiny_e2e(str(hg4_path))
+
+    cfg = HG4ServerConfig(model=str(hg4_path), gpus="none", slots=4, v2=True)
+    engine = load_engine(cfg)
+    httpd = create_http_server("127.0.0.1", 0, engine)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health") as r:
+            assert r.status == 200
+
+        req_body = json.dumps({
+            "model": str(hg4_path),
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "stream": False,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=req_body,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req) as r:
+            assert r.status == 200
+            data = json.loads(r.read().decode("utf-8"))
+            assert data["choices"][0]["message"]["role"] == "assistant"
+            assert data["usage"]["completion_tokens"] >= 1
+
+        req_sse_body = json.dumps({
+            "model": str(hg4_path),
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 3,
+            "stream": True,
+        }).encode("utf-8")
+        req_sse = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=req_sse_body,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req_sse) as r:
+            assert r.status == 200
+            raw_sse = r.read().decode("utf-8")
+            assert "data: [DONE]" in raw_sse
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        engine.session.close()

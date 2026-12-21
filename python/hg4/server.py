@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator, Protocol
 
-from .backend import load_qwen4_engine, load_universal_engine
+from .backend import HG4V2Session, load_qwen4_engine, load_universal_engine
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -49,6 +49,7 @@ class HG4ServerConfig:
     mtp: bool = True
     memory_db: str | None = None
     memory_dsn: str | None = None
+    v2: bool = False
 
 
 def _inject_tools_into_messages(
@@ -407,6 +408,94 @@ class UniversalEngineAdapter:
             }
 
 
+class HG4V2EngineAdapter:
+    """Opt-in HG4 v2 Universal Runtime adapter implementing InferenceEngine."""
+
+    def __init__(
+        self,
+        hg4_file: Path,
+        model_id: str,
+        slots: int = 32,
+        prefix_cache: bool = True,
+        backend: str = "cpu",
+        devs: list[int] | None = None,
+        kv_cap: int = 2048,
+    ) -> None:
+        self.model_id = model_id
+        self.slots = slots
+        self.prefix_cache = prefix_cache
+        self.gpu_resident = backend != "cpu"
+        self._lock = threading.Lock()
+        self.session = HG4V2Session(
+            hg4_file, backend=backend, devs=devs or [0], kv_cap=kv_cap, n_slots=slots
+        )
+        self._tok = None
+        tok_json = hg4_file.parent / "tokenizer.json"
+        if tok_json.is_file():
+            try:
+                from tokenizers import Tokenizer
+
+                self._tok = Tokenizer.from_file(str(tok_json))
+            except Exception:
+                self._tok = None
+
+    def _encode(self, text: str) -> list[int]:
+        if self._tok is not None:
+            ids = list(self._tok.encode(text).ids)
+            return ids or [1]
+        v = max(2, self.session.vocab_size)
+        return [max(1, b % v) for b in text.encode("utf-8")[:64]] or [1]
+
+    def _decode(self, ids: list[int]) -> str:
+        if self._tok is not None:
+            return str(self._tok.decode(ids))
+        return "".join(chr(32 + (t % 95)) for t in ids)
+
+    def complete_iter(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 128,
+        temperature: float = 0.0,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+    ) -> Iterator[dict[str, Any]]:
+        del temperature
+        msgs = _inject_tools_into_messages(messages, tools, tool_choice)
+        prompt = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in msgs) + "\nassistant:"
+        prompt_ids = self._encode(prompt)
+        n_prompt = len(prompt_ids)
+        gen_ids: list[int] = []
+        eos_ids = {128001, 128009, 2}
+
+        with self._lock:
+            logits = self.session.forward(prompt_ids, list(range(n_prompt)))
+            next_tok = max(range(len(logits)), key=lambda i: logits[i])
+            pos = n_prompt
+            for step in range(max(1, int(max_tokens))):
+                if next_tok in eos_ids:
+                    break
+                gen_ids.append(next_tok)
+                piece = self._decode([next_tok])
+                yield {"delta": piece}
+                if step + 1 >= int(max_tokens):
+                    break
+                logits = self.session.forward([next_tok], [pos])
+                next_tok = max(range(len(logits)), key=lambda i: logits[i])
+                pos += 1
+
+        full_text = self._decode(gen_ids)
+        yield {
+            "done": True,
+            "text": full_text,
+            "tool_calls": _extract_tool_calls(full_text),
+            "usage": {
+                "prompt_tokens": n_prompt,
+                "completion_tokens": len(gen_ids),
+                "total_tokens": n_prompt + len(gen_ids),
+            },
+        }
+
+
 class MemoryEngineWrapper:
     """Modular wrapper wiring ``PersistentMemoryStore`` into ``complete_iter``."""
 
@@ -694,25 +783,39 @@ def load_engine(cfg: HG4ServerConfig) -> InferenceEngine:
         os.environ["CLOVER_CUDA_GPUS"] = cfg.gpus
 
     model_path = Path(cfg.model)
-    if not model_path.is_dir():
-        from huggingface_hub import snapshot_download
-
-        model_path = Path(snapshot_download(repo_id=cfg.model))
-
-    if (model_path / "tiktoken.model").is_file() and (model_path / "meta.bin").is_file():
-        engine: InferenceEngine = Qwen4EngineAdapter(
-            model_dir=model_path,
+    if cfg.v2 or (model_path.is_file() and model_path.suffix == ".hg4"):
+        be_kind = "cpu" if cfg.gpus == "none" else "cuda"
+        devs = [0]
+        if cfg.gpus and cfg.gpus not in ("auto", "none"):
+            devs = [int(x.strip()) for x in cfg.gpus.split(",") if x.strip()]
+        engine: InferenceEngine = HG4V2EngineAdapter(
+            hg4_file=model_path,
             model_id=cfg.model,
             slots=cfg.slots,
             prefix_cache=cfg.prefix_cache,
+            backend=be_kind,
+            devs=devs,
         )
     else:
-        engine = UniversalEngineAdapter(
-            model_dir=model_path,
-            model_id=cfg.model,
-            slots=cfg.slots,
-            prefix_cache=cfg.prefix_cache,
-        )
+        if not model_path.is_dir():
+            from huggingface_hub import snapshot_download
+
+            model_path = Path(snapshot_download(repo_id=cfg.model))
+
+        if (model_path / "tiktoken.model").is_file() and (model_path / "meta.bin").is_file():
+            engine = Qwen4EngineAdapter(
+                model_dir=model_path,
+                model_id=cfg.model,
+                slots=cfg.slots,
+                prefix_cache=cfg.prefix_cache,
+            )
+        else:
+            engine = UniversalEngineAdapter(
+                model_dir=model_path,
+                model_id=cfg.model,
+                slots=cfg.slots,
+                prefix_cache=cfg.prefix_cache,
+            )
 
     if cfg.memory_db or cfg.memory_dsn:
         from .memory import PersistentMemoryStore
