@@ -307,6 +307,17 @@ def load_v2_engine(prefer_cuda: bool = True) -> ctypes.CDLL:
     ]
     lib.hg4_v2_forward.restype = ctypes.c_int
 
+    lib.hg4_v2_forward_argmax.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.hg4_v2_forward_argmax.restype = ctypes.c_int
+
     lib.hg4_v2_seq_cp.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int32, ctypes.c_int32]
     lib.hg4_v2_seq_cp.restype = None
 
@@ -369,6 +380,33 @@ class HG4V2Session:
         if rc != 0:
             raise RuntimeError(f"hg4_v2_forward failed with rc={rc}")
         return list(c_log)
+
+    def forward_argmax(
+        self,
+        tokens: list[int],
+        positions: list[int],
+        seq_masks: list[int] | None = None,
+        out_flags: list[int] | None = None,
+    ) -> list[int]:
+        if not self._handle:
+            raise RuntimeError("HG4V2Session is closed")
+        n = len(tokens)
+        if len(positions) != n or n == 0:
+            raise ValueError("tokens and positions must be non-empty and equal length")
+        masks = seq_masks if seq_masks is not None else [1] * n
+        flags = out_flags if out_flags is not None else ([0] * (n - 1) + [1])
+        n_out = sum(1 for f in flags if f)
+
+        c_tok = (ctypes.c_int32 * n)(*tokens)
+        c_pos = (ctypes.c_int32 * n)(*positions)
+        c_msk = (ctypes.c_uint64 * n)(*masks)
+        c_out = (ctypes.c_uint8 * n)(*flags)
+        c_arg = (ctypes.c_int32 * max(1, n_out))()
+
+        rc = int(self._lib.hg4_v2_forward_argmax(self._handle, c_tok, c_pos, c_msk, c_out, n, c_arg))
+        if rc != 0:
+            raise RuntimeError(f"hg4_v2_forward_argmax failed with rc={rc}")
+        return [int(c_arg[i]) for i in range(n_out)]
 
     def seq_cp(self, src: int, dst: int, p0: int, p1: int) -> None:
         if self._handle:

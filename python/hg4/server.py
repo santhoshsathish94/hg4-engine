@@ -528,7 +528,7 @@ class _V2IndependentWorker:
             if self._sys_hash != sh:
                 if self._sys_len > 0:
                     self.session.seq_rm(0, 0, -1)
-                self.session.forward(
+                self.session.forward_argmax(
                     sys_ids,
                     list(range(len(sys_ids))),
                     seq_masks=[1] * len(sys_ids),
@@ -595,14 +595,13 @@ class _V2IndependentWorker:
                     r = _V2SlotReq(slot_id, item, prompt_ids, start_pos, hit, self.worker_id)
                     t0 = time.perf_counter_ns()
                     n = len(r.prompt_ids)
-                    logits = self.session.forward(
+                    r.next_tok = self.session.forward_argmax(
                         r.prompt_ids,
                         list(range(r.start_pos, r.start_pos + n)),
                         seq_masks=[1 << r.slot_id] * n,
                         out_flags=[0] * (n - 1) + [1],
-                    )
+                    )[0]
                     r.pf_ms = (time.perf_counter_ns() - t0) / 1e6
-                    r.next_tok = max(range(len(logits)), key=lambda i: logits[i])
                     if r.next_tok in self._eos_ids:
                         self._finish(r)
                     else:
@@ -629,7 +628,7 @@ class _V2IndependentWorker:
             msks = [1 << r.slot_id for r in batch_reqs]
             outs = [1] * B
             try:
-                all_logits = self.session.forward(toks, poss, seq_masks=msks, out_flags=outs)
+                next_toks = self.session.forward_argmax(toks, poss, seq_masks=msks, out_flags=outs)
             except Exception as exc:
                 for r in batch_reqs:
                     r.q.put({"event": "error", "message": str(exc)})
@@ -644,8 +643,7 @@ class _V2IndependentWorker:
                 if B > r.batch_max:
                     r.batch_max = B
                 r.pos += 1
-                row = all_logits[idx * vocab : (idx + 1) * vocab]
-                r.next_tok = max(range(len(row)), key=lambda i: row[i])
+                r.next_tok = next_toks[idx]
                 if r.next_tok in self._eos_ids:
                     self._finish(r)
                     continue
@@ -691,6 +689,8 @@ class HG4V2EngineAdapter:
                 from tokenizers import Tokenizer
 
                 self._tok = Tokenizer.from_file(str(tok_json))
+                if hasattr(self._tok, "compile"):
+                    self._tok = self._tok.compile()
             except Exception:
                 self._tok = None
 
