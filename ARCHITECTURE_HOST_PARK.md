@@ -22,7 +22,8 @@ Keeping all `32` agents' KV+GDN states in VRAM would OOM or starve context lengt
 
 ![HG4 Multi-Agent Queue and Host-RAM Session Parking](docs/assets/hg4_host_park_architecture.svg)
 
-> **Interactive HTML stepper:** [`docs/hg4_host_park_diagram.html`](docs/hg4_host_park_diagram.html) — download/open locally (zero CDN, light/dark) to click through **1. Queue → 2. Restore → 3. 4-Slot GPU → 4. Park & Tools**.
+> **Interactive HTML stepper:** [`docs/hg4_host_park_diagram.html`](docs/hg4_host_park_diagram.html) — download/open locally (zero CDN, light/dark) to click through **1. Queue → 2. Restore → 3. 4-Slot GPU → 4. Park & Tools**.  
+> **Two simple pieces:** run the **agents & `0B` tools** on *any* CPU host (a laptop, small VM, or home/cloud server — nothing special required), and point them over HTTP/SSH at **one GPU inference server** (`1× RTX 3090`, `$0.20/hr` on-demand).
 
 ### Runtime Flags & Environment
 ```bash
@@ -49,7 +50,7 @@ Every response returns live instrumentation directly from `server.py`: `slot_id`
 | `N = 8` wall | `11,848.7 ms` | **`1,593.6 ms`** | **`7.4×`** |
 | Multi-turn `3,060 → 3,374` tok | `2,056.2 ms` | **`257.6 / 207.5 ms`** | **`8–10×`** |
 
-### Real Autonomous Agent Runs (`k3` workers → `1× RTX 3090`, `0B` tool execution between turns)
+### Real Autonomous Agent Runs (CPU Agent Host → `1× RTX 3090`, `0B` tool execution between turns)
 | Workload | `N` | Completion / 0B Accuracy | Wall Time | Cache Hit (T2/T3) | Restore / Save (med) | Batch Fill | GPU Util (mean / max) | Power (mean / max) | Peak VRAM | Host RAM Δ |
 | :--- | ---: | :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Long-gen case studies | `8` | `8/8` (`114.2 gen tok/s`, `+77%`) | `511.3s` (`−35%`) | `97.4%` (`37/38`) | `3.5–3.7 ms` | `4.00` | — | — | `22.2 GiB` | minimal |

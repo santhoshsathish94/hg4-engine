@@ -72,15 +72,15 @@
     </div>
 
     <div class="grid">
-      <div id="box-k3" class="card">
-        <div class="card-head"><span>1. k3 Hub &amp; Agents</span><span class="mono muted">N = 1..32</span></div>
+      <div id="box-host" class="card">
+        <div class="card-head"><span>1. Agent Host (Any CPU)</span><span class="mono muted">1..32</span></div>
         <div class="agents">
           <div class="chip">A1</div><div class="chip">A2</div><div class="chip">&hellip;</div><div class="chip">A32</div>
         </div>
         <ul class="bullets">
+          <li>Laptop, VM, or any CPU server</li>
           <li>Unique <span class="mono" style="color:var(--fg)">session_id</span> per agent</li>
-          <li>Deterministic <span class="mono">0B</span> tools (<span class="mono">alphafill-qc</span>)</li>
-          <li>Shared SQLite WAL + graph memory</li>
+          <li>Deterministic <span class="mono">0B</span> tools + shared DB</li>
         </ul>
         <div class="foot mono ok">$0 GPU / token for tools</div>
       </div>
@@ -129,7 +129,7 @@
 
   <script>
     const boxes = {
-      k3: document.getElementById('box-k3'),
+      host: document.getElementById('box-host'),
       sched: document.getElementById('box-sched'),
       ram: document.getElementById('box-ram'),
       gpu: document.getElementById('box-gpu'),
@@ -137,11 +137,11 @@
     const caption = document.getElementById('caption');
     const btns = document.querySelectorAll('#controls button');
     const states = {
-      0: { hi: ['k3', 'sched', 'ram', 'gpu'], text: 'Full loop: Up to 32 interleaved agents on k3 share 4 live GPU decode slots on 1\u00d7 RTX 3090. Idle sessions park KV+GDN state in pinned Host RAM (zero VRAM growth, 100% Turn 2/3 cache hit). Click steps 1\u20134 to inspect each stage.' },
-      1: { hi: ['k3', 'sched'], text: 'Step 1 \u2014 Arrive & Queue: Up to 32 k3 agents send HTTP requests with unique session_ids and a byte-static system prefix into hg4/server.py.' },
+      0: { hi: ['host', 'sched', 'ram', 'gpu'], text: 'Full loop: Split inference (1\u00d7 RTX 3090) from agent execution (any laptop, VM, or CPU server). Up to 32 interleaved agents share 4 live GPU decode slots; idle sessions park KV+GDN state in Host RAM (zero VRAM growth, 100% Turn 2/3 cache hit). Click steps 1\u20134 to inspect each stage.' },
+      1: { hi: ['host', 'sched'], text: 'Step 1 \u2014 Arrive & Queue: Up to 32 agents on any CPU host send HTTP requests with unique session_ids and a byte-static system prefix into hg4/server.py.' },
       2: { hi: ['ram', 'sched', 'gpu'], text: 'Step 2 \u2014 Restore KV+GDN: If parked in Host RAM, hg_engine_gpu_restore_slot_host copies the ~106\u2013142 MB state back into a free GPU slot in 3.4\u20133.6 ms (skipping full prefill).' },
       3: { hi: ['gpu', 'sched'], text: 'Step 3 \u2014 4-Slot Clubbed Decode: All 4 active GPU slots share Qwen4-35B-HG4 weights in flat 22,768 MiB VRAM (4.00/4.00 batch fill, 63.1% mean GPU util, 252 W mean power at N=32).' },
-      4: { hi: ['ram', 'k3'], text: 'Step 4 \u2014 Park & Run k3 Tools: At the assistant header boundary (L - len(asst_hdr)), the updated KV+GDN state saves back to Host RAM in 4.3\u20134.5 ms so another waiting agent takes the slot immediately while this agent runs 0B CPU tools on k3.' },
+      4: { hi: ['ram', 'host'], text: 'Step 4 \u2014 Park & Run CPU Tools: At the assistant header boundary (L - len(asst_hdr)), the updated KV+GDN state saves back to Host RAM in 4.3\u20134.5 ms so another waiting agent takes the slot immediately while this agent runs 0B tools on the CPU host.' },
     };
     function setStep(s) {
       const st = states[s];
