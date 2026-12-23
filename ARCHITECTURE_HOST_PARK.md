@@ -20,16 +20,9 @@ Keeping all `32` agents' KV+GDN states in VRAM would OOM or starve context lengt
 
 ## 2. Lifecycle (3-Tier Flow)
 
-> **Interactive view:** open [`docs/hg4_host_park_diagram.html`](docs/hg4_host_park_diagram.html) locally (or via any HTML preview) to step interactively through **Queue → Restore → 4-Slot GPU → Park & Tools**.
+![HG4 Multi-Agent Queue and Host-RAM Session Parking](docs/assets/hg4_host_park_architecture.svg)
 
-```mermaid
-flowchart TD
-    A["k3 Hub and Agents (N = 1..32)\nUnique session_id + 0B Tools ($0 GPU)"] -->|"1. HTTP request + static prefix"| S["Clubbed Queue (hg4/server.py)\nFills 4.00/4.00 batch slots"]
-    S -->|"3. Active wave"| G["RTX 3090 VRAM (Flat 22.2 GiB)\nSlot 0 | Slot 1 | Slot 2 | Slot 3\nQwen4-35B-HG4 ($0.20/hr on-demand)"]
-    G -->|"4. Save (4.3-4.5 ms)"| R["Pinned Host RAM (max = 32)\n~106-142 MB/agent | 100% T2/T3 hit"]
-    R -->|"2. Restore (3.4-3.6 ms)"| G
-    R -.->|"Waits during k3 tools"| A
-```
+> **Interactive HTML stepper:** [`docs/hg4_host_park_diagram.html`](docs/hg4_host_park_diagram.html) — download/open locally (zero CDN, light/dark) to click through **1. Queue → 2. Restore → 3. 4-Slot GPU → 4. Park & Tools**.
 
 ### Runtime Flags & Environment
 ```bash
