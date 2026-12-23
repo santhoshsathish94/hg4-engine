@@ -212,6 +212,11 @@ typedef int   (*hg_engine_gpu_save_prefix_fn)(void *ctx, int prefix_len);
 typedef int   (*hg_engine_gpu_restore_prefix_fn)(void *ctx, int prefix_len);
 typedef int   (*hg_engine_gpu_save_session_fn)(void *ctx, int session_len);
 typedef int   (*hg_engine_gpu_restore_session_fn)(void *ctx, int session_len);
+typedef void *(*hg_engine_gpu_host_alloc_fn)(size_t bytes);
+typedef void  (*hg_engine_gpu_host_free_fn)(void *ptr);
+typedef size_t (*hg_engine_gpu_slot_state_bytes_fn)(void *ctx, int max_len, int slot_stride);
+typedef int   (*hg_engine_gpu_save_slot_host_fn)(void *ctx, int slot, int len, int slot_stride, void *buf, size_t cap);
+typedef int   (*hg_engine_gpu_restore_slot_host_fn)(void *ctx, int slot, int len, int slot_stride, const void *buf, size_t cap);
 typedef int   (*hg_engine_gpu_step_slotted_fn)(
     void *ctx,
     const int *h_ids, const int *h_slots, const int *h_pos, int T, int slot_stride,
@@ -282,6 +287,11 @@ static hg_engine_gpu_save_prefix_fn   g_fn_hg_engine_save_pfx  = NULL;
 static hg_engine_gpu_restore_prefix_fn g_fn_hg_engine_rest_pfx = NULL;
 static hg_engine_gpu_save_session_fn  g_fn_hg_engine_save_sess = NULL;
 static hg_engine_gpu_restore_session_fn g_fn_hg_engine_rest_sess = NULL;
+static hg_engine_gpu_host_alloc_fn        g_fn_hg_engine_host_alloc = NULL;
+static hg_engine_gpu_host_free_fn         g_fn_hg_engine_host_free = NULL;
+static hg_engine_gpu_slot_state_bytes_fn  g_fn_hg_engine_slot_bytes = NULL;
+static hg_engine_gpu_save_slot_host_fn    g_fn_hg_engine_save_slot = NULL;
+static hg_engine_gpu_restore_slot_host_fn g_fn_hg_engine_rest_slot = NULL;
 static hg_engine_gpu_step_slotted_fn  g_fn_hg_engine_slotted   = NULL;
 static hg_engine_gpu_set_sample_params_fn g_fn_hg_engine_set_sample = NULL;
 static hg_engine_gpu_set_soft_inputs_fn g_fn_hg_engine_set_soft = NULL;
@@ -380,6 +390,11 @@ static void hg_cuda_hook_init_once(void) {
         g_fn_hg_engine_rest_pfx  = (hg_engine_gpu_restore_prefix_fn)dlsym(h, "hg_engine_gpu_restore_prefix");
         g_fn_hg_engine_save_sess = (hg_engine_gpu_save_session_fn)dlsym(h, "hg_engine_gpu_save_session");
         g_fn_hg_engine_rest_sess = (hg_engine_gpu_restore_session_fn)dlsym(h, "hg_engine_gpu_restore_session");
+        g_fn_hg_engine_host_alloc = (hg_engine_gpu_host_alloc_fn)dlsym(h, "hg_engine_gpu_host_alloc");
+        g_fn_hg_engine_host_free  = (hg_engine_gpu_host_free_fn)dlsym(h, "hg_engine_gpu_host_free");
+        g_fn_hg_engine_slot_bytes = (hg_engine_gpu_slot_state_bytes_fn)dlsym(h, "hg_engine_gpu_slot_state_bytes");
+        g_fn_hg_engine_save_slot  = (hg_engine_gpu_save_slot_host_fn)dlsym(h, "hg_engine_gpu_save_slot_host");
+        g_fn_hg_engine_rest_slot  = (hg_engine_gpu_restore_slot_host_fn)dlsym(h, "hg_engine_gpu_restore_slot_host");
         g_fn_hg_engine_slotted   = (hg_engine_gpu_step_slotted_fn)dlsym(h, "hg_engine_gpu_step_slotted");
         g_fn_hg_engine_set_sample = (hg_engine_gpu_set_sample_params_fn)dlsym(h, "hg_engine_gpu_set_sample_params");
         g_fn_hg_engine_set_soft  = (hg_engine_gpu_set_soft_inputs_fn)dlsym(h, "hg_engine_gpu_set_soft_inputs");
@@ -458,6 +473,22 @@ static inline int hg_cuda_dispatch_engine_save_session(void *ctx, int session_le
         return g_fn_hg_engine_save_sess(ctx, session_len);
     }
     return 0;
+}
+
+static inline void *hg_cuda_dispatch_engine_host_alloc(size_t bytes) {
+    return (g_hg_cuda_hook_state == 1 && g_fn_hg_engine_host_alloc) ? g_fn_hg_engine_host_alloc(bytes) : NULL;
+}
+static inline void hg_cuda_dispatch_engine_host_free(void *ptr) {
+    if (g_hg_cuda_hook_state == 1 && g_fn_hg_engine_host_free && ptr) g_fn_hg_engine_host_free(ptr);
+}
+static inline size_t hg_cuda_dispatch_engine_slot_state_bytes(void *ctx, int max_len, int slot_stride) {
+    return (g_hg_cuda_hook_state == 1 && g_fn_hg_engine_slot_bytes && ctx) ? g_fn_hg_engine_slot_bytes(ctx, max_len, slot_stride) : 0u;
+}
+static inline int hg_cuda_dispatch_engine_save_slot_host(void *ctx, int slot, int len, int slot_stride, void *buf, size_t cap) {
+    return (g_hg_cuda_hook_state == 1 && g_fn_hg_engine_save_slot && ctx) ? g_fn_hg_engine_save_slot(ctx, slot, len, slot_stride, buf, cap) : 0;
+}
+static inline int hg_cuda_dispatch_engine_restore_slot_host(void *ctx, int slot, int len, int slot_stride, const void *buf, size_t cap) {
+    return (g_hg_cuda_hook_state == 1 && g_fn_hg_engine_rest_slot && ctx) ? g_fn_hg_engine_rest_slot(ctx, slot, len, slot_stride, buf, cap) : 0;
 }
 
 static inline int hg_cuda_dispatch_engine_restore_session(void *ctx, int session_len) {

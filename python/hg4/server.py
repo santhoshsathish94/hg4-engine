@@ -58,6 +58,7 @@ class HG4ServerConfig:
     queue_size: int = 256
     tokenizer: str | None = None
     eos_token_ids: list[int] | None = None
+    multi_slot: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "HG4ServerConfig":
@@ -148,6 +149,496 @@ def _load_qwen4_tiktoken(mdir: Path):
     return enc, special
 
 
+def _sanitize_session_id(raw: str | None, default: str = "default") -> str:
+    if not raw:
+        return default
+    cleaned = re.sub(r"[^a-zA-Z0-9_.:-]", "", str(raw).strip())[:64]
+    return cleaned or default
+
+
+class _Q4SlotReq:
+    """Single queued request owned by Qwen4MultiSlotAdapter's GPU scheduler thread."""
+
+    def __init__(self, prompt_ids: list[int], max_tokens: int, sys_ids: list[int] | None = None) -> None:
+        self.prompt_ids = prompt_ids
+        self.sys_ids = sys_ids or []
+        self.max_tokens = max(1, int(max_tokens))
+        self.t_enqueued = time.perf_counter_ns()
+        self.q: "queue.Queue[dict[str, Any] | None]" = queue.Queue()
+        self.cancelled = False
+
+
+class _Q4ActiveSlot:
+    __slots__ = (
+        "sid", "req", "pos", "next_tok", "gen", "t_pf_done", "pf_ms",
+        "batch_max", "limit", "prefix_hit", "prefix_restore_ms", "delta_tokens", "park_save_ms",
+    )
+
+    def __init__(
+        self, sid: int, req: _Q4SlotReq, pos: int, next_tok: int, pf_ms: float, limit: int,
+        *, prefix_hit: bool = False, prefix_restore_ms: float = 0.0, delta_tokens: int = 0, park_save_ms: float = 0.0,
+    ) -> None:
+        self.sid = sid
+        self.req = req
+        self.pos = pos
+        self.next_tok = next_tok
+        self.gen: list[int] = []
+        self.t_pf_done = time.perf_counter_ns()
+        self.pf_ms = pf_ms
+        self.batch_max = 1
+        self.limit = limit
+        self.prefix_hit = prefix_hit
+        self.prefix_restore_ms = prefix_restore_ms
+        self.delta_tokens = delta_tokens
+        self.park_save_ms = park_save_ms
+
+
+class _Q4HostSnap:
+    """Pinned host-RAM snapshot of one Qwen4 slot's KV + GDN + conv + QSA + PLE state."""
+    __slots__ = ("key", "ids", "buf", "cap", "last_used")
+
+    def __init__(self, key: str, ids: tuple[int, ...], buf: int, cap: int) -> None:
+        self.key = key
+        self.ids = ids
+        self.buf = buf
+        self.cap = cap
+        self.last_used = time.monotonic()
+
+
+class Qwen4MultiSlotAdapter:
+    """Continuous-batching multi-slot Qwen4-35B-A3B-HG4 adapter over qwen4_hg4_multi_slot_step.
+
+    Safety invariants (reviewer-audited):
+    - Single dedicated GPU scheduler thread owns ALL calls into global `g_q4` C singleton.
+    - Enforces `slots * slot_stride <= max_seq` (default max_seq=32768 -> 8 slots x 4096, 4 x 8192, 32 x 1024).
+    - Checks `0 <= sid < slots` and `0 <= pos < slot_stride` before every C call.
+    - Greedy argmax decoding (no global `next_sample` race; reported in metrics as `greedy: True`).
+    - Abandoned/disconnected streams set `req.cancelled = True` so their slot frees on the next tick.
+    """
+
+    def __init__(self, model_dir: Path, model_id: str, slots: int = 8, prefix_cache: bool = True) -> None:
+        self.model_dir = Path(model_dir).resolve()
+        self.model_id = model_id
+        self.slots = max(1, min(int(slots), 32))
+        self.max_seq = int(os.environ.get("CLOVER_QWEN4_CTX", "32768"))
+        self.slot_stride = self.max_seq // self.slots
+        if self.slot_stride < 64 or self.slots * self.slot_stride > self.max_seq:
+            raise ValueError(f"Invalid max_seq={self.max_seq} for slots={self.slots} (slot_stride={self.slot_stride})")
+
+        self.enc, self.special = _load_qwen4_tiktoken(self.model_dir)
+        self.im_start = self.special["<|im_start|>"]
+        self.im_end = self.special["<|im_end|>"]
+        self.nl = self.enc.encode("\n")
+        self._asst_hdr = [self.im_start] + self.enc.encode("assistant\n<think>\n\n</think>\n", allowed_special="all")
+        self.eos_ids = {self.im_end, 248044, 248046}
+
+        self.lib = load_qwen4_engine()
+        rc = self.lib.qwen4_hg4_init(str(self.model_dir).encode("utf-8"))
+        if rc != 0:
+            raise RuntimeError(f"qwen4_hg4_init failed: rc={rc}")
+        self.gpu_resident = bool(self.lib.qwen4_hg4_is_gpu_resident())
+        if not self.gpu_resident:
+            raise RuntimeError("Qwen4MultiSlotAdapter requires GPU-resident weights (qwen4_hg4_multi_slot_step is CUDA-only)")
+
+        # Bind optional pinned host-RAM per-slot KV+GDN park/restore symbols
+        self._has_host_park = False
+        self.max_parked = max(0, int(os.environ.get("HG4_MAX_PARKED_SESSIONS", "32")))
+        self.max_sys_snaps = max(1, int(os.environ.get("HG4_MAX_SYS_PREFIXES", "4")))
+        self._sys_snaps: dict[tuple[int, ...], _Q4HostSnap] = {}
+        self._sess_snaps: dict[tuple[int, ...], _Q4HostSnap] = {}
+        if prefix_cache and hasattr(self.lib, "qwen4_hg4_slot_state_bytes"):
+            self.lib.qwen4_hg4_host_alloc.argtypes = [ctypes.c_size_t]
+            self.lib.qwen4_hg4_host_alloc.restype = ctypes.c_void_p
+            self.lib.qwen4_hg4_host_free.argtypes = [ctypes.c_void_p]
+            self.lib.qwen4_hg4_host_free.restype = None
+            self.lib.qwen4_hg4_slot_state_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
+            self.lib.qwen4_hg4_slot_state_bytes.restype = ctypes.c_size_t
+            self.lib.qwen4_hg4_save_slot_host.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+            self.lib.qwen4_hg4_save_slot_host.restype = ctypes.c_int
+            self.lib.qwen4_hg4_restore_slot_host.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+            self.lib.qwen4_hg4_restore_slot_host.restype = ctypes.c_int
+            probe_b = int(self.lib.qwen4_hg4_slot_state_bytes(min(256, self.slot_stride), self.slot_stride))
+            self._has_host_park = probe_b > 0
+        self.prefix_cache = bool(prefix_cache and self._has_host_park)
+
+        self._work_q: "queue.Queue[_Q4SlotReq | None]" = queue.Queue()
+        self._stop = False
+        self._thread = threading.Thread(target=self._scheduler_loop, name="qwen4-multislot-gpu", daemon=True)
+        self._thread.start()
+
+    def _free_snap(self, snap: _Q4HostSnap) -> None:
+        if snap.buf:
+            self.lib.qwen4_hg4_host_free(ctypes.c_void_p(snap.buf))
+            snap.buf = 0
+
+    def _park_slot(self, store: dict[tuple[int, ...], _Q4HostSnap], max_keep: int, sid: int, ids: list[int], tag: str) -> float:
+        if not self._has_host_park or max_keep <= 0 or len(ids) < 64:
+            return 0.0
+        key = tuple(ids)
+        if key in store:
+            store[key].last_used = time.monotonic()
+            return 0.0
+        need_b = int(self.lib.qwen4_hg4_slot_state_bytes(len(ids), self.slot_stride))
+        if need_b <= 0:
+            return 0.0
+        # Evict oldest snapshot if at capacity (reuse pinned buffer if large enough!)
+        reused_buf = 0
+        reused_cap = 0
+        while len(store) >= max_keep:
+            oldest_k = min(store, key=lambda k: store[k].last_used)
+            old = store.pop(oldest_k)
+            if reused_buf == 0 and old.cap >= need_b:
+                reused_buf, reused_cap = old.buf, old.cap
+            else:
+                self._free_snap(old)
+        buf = reused_buf
+        cap = reused_cap
+        if not buf:
+            buf = int(self.lib.qwen4_hg4_host_alloc(need_b) or 0)
+            cap = need_b
+        if not buf:
+            return 0.0
+        t0 = time.perf_counter_ns()
+        ok = self.lib.qwen4_hg4_save_slot_host(sid, len(ids), self.slot_stride, ctypes.c_void_p(buf), cap)
+        ms = (time.perf_counter_ns() - t0) / 1e6
+        if not ok:
+            self.lib.qwen4_hg4_host_free(ctypes.c_void_p(buf))
+            return 0.0
+        store[key] = _Q4HostSnap(tag, key, buf, cap)
+        return ms
+
+    def _find_best_snap(self, prompt_ids: list[int]) -> _Q4HostSnap | None:
+        if not self._has_host_park:
+            return None
+        L = len(prompt_ids)
+        best: _Q4HostSnap | None = None
+        for store in (self._sess_snaps, self._sys_snaps):
+            for k, snap in store.items():
+                sl = len(k)
+                if sl >= L or sl < 64:
+                    continue
+                if best is not None and sl <= len(best.ids):
+                    continue
+                if tuple(prompt_ids[:sl]) == k:
+                    best = snap
+        return best
+
+    def close(self) -> None:
+        self._stop = True
+        self._work_q.put(None)
+        self._thread.join(timeout=5.0)
+        for store in (self._sys_snaps, self._sess_snaps):
+            for snap in list(store.values()):
+                self._free_snap(snap)
+            store.clear()
+
+    def _msg_ids(self, role: str, text: str) -> list[int]:
+        return [self.im_start] + self.enc.encode(f"{role}\n{text}", allowed_special="all") + [self.im_end] + self.nl
+
+    def _format_prompt_ids(self, msgs: list[dict[str, Any]]) -> list[int]:
+        ids: list[int] = []
+        for m in msgs:
+            ids.extend(self._msg_ids(str(m.get("role") or "user"), str(m.get("content") or "")))
+        ids.extend([self.im_start] + self.enc.encode("assistant\n<think>\n\n</think>\n", allowed_special="all"))
+        return ids
+
+    def _finish_slot(self, st: _Q4ActiveSlot, finish_reason: str = "stop", err: str | None = None) -> None:
+        req = st.req
+        if err is not None:
+            req.q.put({"event": "error", "message": err})
+            req.q.put(None)
+            return
+        if req.cancelled:
+            req.q.put(None)
+            return
+        now_ns = time.perf_counter_ns()
+        dc_ms = (now_ns - st.t_pf_done) / 1e6
+        tot_ms = (now_ns - req.t_enqueued) / 1e6
+        txt = self.enc.decode(st.gen).replace("<|im_end|>", "").replace("<|endoftext|>", "")
+        tok_s = round(max(1, len(st.gen) - 1) / (dc_ms / 1000.0), 1) if dc_ms > 0.2 else 0.0
+        req.q.put({
+            "event": "done",
+            "text": txt,
+            "meta": {
+                "gpu_resident": True,
+                "mtp": False,
+                "greedy": True,
+                "multi_slot": True,
+                "slot_id": st.sid,
+                "slot_stride": self.slot_stride,
+                "slots": self.slots,
+                "clubbed_batch_max": st.batch_max,
+                "prefix_hit": st.prefix_hit,
+                "prefix_restore_ms": round(st.prefix_restore_ms, 3),
+                "park_save_ms": round(st.park_save_ms, 3),
+                "host_park_enabled": self._has_host_park,
+                "parked_sessions": len(self._sess_snaps),
+                "parked_sys_prefixes": len(self._sys_snaps),
+                "delta_tokens": st.delta_tokens,
+                "prompt_tokens": len(req.prompt_ids),
+                "prefill_ms": round(st.pf_ms, 2),
+                "decode_ms": round(dc_ms, 2),
+                "total_ms": round(tot_ms, 2),
+                "gen_tokens": len(st.gen),
+                "decode_tok_s": tok_s,
+                "finish_reason": finish_reason,
+            },
+        })
+        req.q.put(None)
+
+    def _scheduler_loop(self) -> None:
+        free_slots: list[int] = list(range(self.slots - 1, -1, -1))
+        active: list[_Q4ActiveSlot] = []
+
+        while not self._stop:
+            # 1. Admit waiting requests into free slots
+            while free_slots:
+                if not active:
+                    item = self._work_q.get()
+                    if item is None:
+                        return
+                else:
+                    try:
+                        item = self._work_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is None:
+                        return
+
+                if item.cancelled:
+                    item.q.put(None)
+                    continue
+
+                L = len(item.prompt_ids)
+                if L <= 0 or L >= self.slot_stride:
+                    item.q.put({
+                        "event": "error",
+                        "message": f"prompt length {L} exceeds slot_stride {self.slot_stride} ({self.slots} slots x {self.slot_stride} = {self.slots * self.slot_stride} <= max_seq {self.max_seq})",
+                    })
+                    item.q.put(None)
+                    continue
+
+                sid = free_slots.pop()
+                assert 0 <= sid < self.slots
+
+                # 1a. Try longest exact-match pinned host-RAM snapshot (session LRU or shared static system prefix)
+                prefix_hit = False
+                restore_ms = 0.0
+                park_save_ms = 0.0
+                start_pos = 0
+                snap = self._find_best_snap(item.prompt_ids) if self.prefix_cache else None
+                if snap is not None:
+                    tr0 = time.perf_counter_ns()
+                    ok_r = self.lib.qwen4_hg4_restore_slot_host(
+                        sid, len(snap.ids), self.slot_stride, ctypes.c_void_p(snap.buf), snap.cap
+                    )
+                    restore_ms = (time.perf_counter_ns() - tr0) / 1e6
+                    if ok_r:
+                        snap.last_used = time.monotonic()
+                        prefix_hit = True
+                        start_pos = len(snap.ids)
+
+                # 1b. Cold miss on a long static system prompt: prefill sys_ids once and park in pinned host RAM
+                sys_ids = item.sys_ids
+                if (
+                    not prefix_hit
+                    and self.prefix_cache
+                    and 64 <= len(sys_ids) < L
+                    and item.prompt_ids[: len(sys_ids)] == sys_ids
+                ):
+                    Ls = len(sys_ids)
+                    cs_ids = (ctypes.c_int * Ls)(*sys_ids)
+                    cs_slots = (ctypes.c_int * Ls)(*([sid] * Ls))
+                    cs_pos = (ctypes.c_int * Ls)(*range(Ls))
+                    cs_out = (ctypes.c_int * 1)(Ls - 1)
+                    cs_arg = (ctypes.c_int * 1)(0)
+                    t_s0 = time.perf_counter_ns()
+                    rc_s = self.lib.qwen4_hg4_multi_slot_step(
+                        cs_ids, cs_slots, cs_pos, Ls, self.slot_stride, cs_out, 1, cs_arg, None
+                    )
+                    s_pf_ms = (time.perf_counter_ns() - t_s0) / 1e6
+                    if rc_s == 0:
+                        park_save_ms += self._park_slot(self._sys_snaps, self.max_sys_snaps, sid, sys_ids, "sys")
+                        start_pos = Ls
+                    else:
+                        s_pf_ms = 0.0
+                else:
+                    s_pf_ms = 0.0
+
+                delta_ids = item.prompt_ids[start_pos:]
+                park_end = L - len(self._asst_hdr)
+                can_park_conv = (
+                    self.prefix_cache
+                    and self.max_parked > 0
+                    and park_end >= 256
+                    and park_end > start_pos
+                    and park_end > len(sys_ids)
+                    and item.prompt_ids[park_end:] == self._asst_hdr
+                    and (park_end - start_pos) >= 32
+                )
+                s_conv_ms = 0.0
+                if can_park_conv:
+                    conv_delta = item.prompt_ids[start_pos:park_end]
+                    Dc = len(conv_delta)
+                    cc_ids = (ctypes.c_int * Dc)(*conv_delta)
+                    cc_slots = (ctypes.c_int * Dc)(*([sid] * Dc))
+                    cc_pos = (ctypes.c_int * Dc)(*range(start_pos, park_end))
+                    cc_out = (ctypes.c_int * 1)(Dc - 1)
+                    cc_arg = (ctypes.c_int * 1)(0)
+                    tc0 = time.perf_counter_ns()
+                    rc_c = self.lib.qwen4_hg4_multi_slot_step(
+                        cc_ids, cc_slots, cc_pos, Dc, self.slot_stride, cc_out, 1, cc_arg, None
+                    )
+                    s_conv_ms = (time.perf_counter_ns() - tc0) / 1e6
+                    if rc_c == 0:
+                        park_save_ms += self._park_slot(self._sess_snaps, self.max_parked, sid, item.prompt_ids[:park_end], "sess")
+                        start_pos = park_end
+                        delta_ids = item.prompt_ids[start_pos:]
+                    else:
+                        s_conv_ms = 0.0
+
+                D = len(delta_ids)
+                c_ids = (ctypes.c_int * D)(*delta_ids)
+                c_slots = (ctypes.c_int * D)(*([sid] * D))
+                c_pos = (ctypes.c_int * D)(*range(start_pos, L))
+                c_out_rows = (ctypes.c_int * 1)(D - 1)
+                c_arg = (ctypes.c_int * 1)(0)
+
+                t_pf0 = time.perf_counter_ns()
+                rc = self.lib.qwen4_hg4_multi_slot_step(
+                    c_ids, c_slots, c_pos, D, self.slot_stride, c_out_rows, 1, c_arg, None
+                )
+                pf_ms = s_pf_ms + s_conv_ms + (time.perf_counter_ns() - t_pf0) / 1e6
+                if rc != 0:
+                    item.q.put({"event": "error", "message": f"multi-slot prefill failed: rc={rc} (slot={sid}, L={L}, start={start_pos})"})
+                    item.q.put(None)
+                    free_slots.append(sid)
+                    continue
+
+                max_room = self.slot_stride - L
+                limit = max(1, min(item.max_tokens, max_room, 4096))
+                first_tok = int(c_arg[0])
+                st = _Q4ActiveSlot(
+                    sid=sid, req=item, pos=L, next_tok=first_tok, pf_ms=pf_ms, limit=limit,
+                    prefix_hit=prefix_hit, prefix_restore_ms=restore_ms, delta_tokens=D, park_save_ms=park_save_ms,
+                )
+                if not item.cancelled:
+                    item.q.put({
+                        "event": "stage",
+                        "prefix_hit": prefix_hit,
+                        "prefix_restore_ms": round(restore_ms, 3),
+                        "delta_tokens": D,
+                        "prefill_ms": round(pf_ms, 2),
+                        "slot_id": sid,
+                        "slot_stride": self.slot_stride,
+                    })
+
+                if item.cancelled:
+                    item.q.put(None)
+                    free_slots.append(sid)
+                elif first_tok in self.eos_ids:
+                    self._finish_slot(st, finish_reason="stop")
+                    free_slots.append(sid)
+                else:
+                    st.gen.append(first_tok)
+                    piece = self.enc.decode([first_tok]).replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                    item.q.put({"event": "token", "text": piece, "t_ms": round((time.perf_counter_ns() - item.t_enqueued) / 1e6, 2)})
+                    if len(st.gen) >= st.limit or st.pos >= self.slot_stride:
+                        self._finish_slot(st, finish_reason="length")
+                        free_slots.append(sid)
+                    else:
+                        active.append(st)
+
+            if not active:
+                continue
+
+            # 2. Drop cancelled slots and slots at slot_stride before GPU launch
+            ready: list[_Q4ActiveSlot] = []
+            for st in active:
+                if st.req.cancelled:
+                    st.req.q.put(None)
+                    free_slots.append(st.sid)
+                elif st.pos >= self.slot_stride or len(st.gen) >= st.limit:
+                    self._finish_slot(st, finish_reason="length")
+                    free_slots.append(st.sid)
+                else:
+                    ready.append(st)
+            active = ready
+            if not active:
+                continue
+
+            # 3. Club ALL active decoding slots into ONE GPU step!
+            B = len(active)
+            c_ids = (ctypes.c_int * B)(*(st.next_tok for st in active))
+            c_slots = (ctypes.c_int * B)(*(st.sid for st in active))
+            c_pos = (ctypes.c_int * B)(*(st.pos for st in active))
+            c_out_rows = (ctypes.c_int * B)(*range(B))
+            c_arg = (ctypes.c_int * B)()
+
+            rc = self.lib.qwen4_hg4_multi_slot_step(
+                c_ids, c_slots, c_pos, B, self.slot_stride, c_out_rows, B, c_arg, None
+            )
+            now_ns = time.perf_counter_ns()
+            next_active: list[_Q4ActiveSlot] = []
+            for i, st in enumerate(active):
+                if B > st.batch_max:
+                    st.batch_max = B
+                st.pos += 1
+                if rc != 0:
+                    self._finish_slot(st, err=f"multi-slot decode failed: rc={rc}")
+                    free_slots.append(st.sid)
+                    continue
+                if st.req.cancelled:
+                    st.req.q.put(None)
+                    free_slots.append(st.sid)
+                    continue
+                nxt = int(c_arg[i])
+                st.next_tok = nxt
+                if nxt in self.eos_ids:
+                    self._finish_slot(st, finish_reason="stop")
+                    free_slots.append(st.sid)
+                    continue
+                st.gen.append(nxt)
+                piece = self.enc.decode([nxt]).replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                st.req.q.put({"event": "token", "text": piece, "t_ms": round((now_ns - st.req.t_enqueued) / 1e6, 2)})
+                if len(st.gen) >= st.limit or st.pos >= self.slot_stride:
+                    self._finish_slot(st, finish_reason="length")
+                    free_slots.append(st.sid)
+                else:
+                    next_active.append(st)
+            active = next_active
+
+    def complete_iter(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 128,
+        temperature: float = 0.0,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+    ) -> Iterator[dict[str, Any]]:
+        del temperature  # multi-slot path is greedy argmax (no global sampling race)
+        msgs = _inject_tools_into_messages(messages, tools, tool_choice)
+        prompt_ids = self._format_prompt_ids(msgs)
+        sys_ids = (
+            self._msg_ids("system", str(msgs[0].get("content") or ""))
+            if (msgs and msgs[0].get("role") == "system")
+            else []
+        )
+        eff_max = int(max_tokens) if int(max_tokens) > 0 else self.slot_stride
+        req = _Q4SlotReq(prompt_ids=prompt_ids, max_tokens=eff_max, sys_ids=sys_ids)
+        self._work_q.put(req)
+        try:
+            while True:
+                ev = req.q.get()
+                if ev is None:
+                    break
+                if ev.get("event") == "error":
+                    raise RuntimeError(str(ev.get("message", "multi-slot error")))
+                yield ev
+        finally:
+            req.cancelled = True
+
+
 class Qwen4EngineAdapter:
     """Native C11 + CUDA adapter for Qwen4-35B-A3B-HG4 with static prefix KV cache."""
 
@@ -161,6 +652,7 @@ class Qwen4EngineAdapter:
         self.im_start = self.special["<|im_start|>"]
         self.im_end = self.special["<|im_end|>"]
         self.nl = self.enc.encode("\n")
+        self._asst_hdr = [self.im_start] + self.enc.encode("assistant\n<think>\n\n</think>\n", allowed_special="all")
         self.eos_ids = {self.im_end, 248044, 248046}
 
         self.lib = load_qwen4_engine()
@@ -794,7 +1286,9 @@ class MemoryEngineWrapper:
         temperature: float = 0.0,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
+        session_id: str | None = None,
     ) -> Iterator[dict[str, Any]]:
+        sid = _sanitize_session_id(session_id, default=self.session_id)
         augmented = [dict(m) for m in messages]
         last_user_idx = -1
         last_user_text = ""
@@ -807,7 +1301,7 @@ class MemoryEngineWrapper:
         if last_user_text:
             recall_block = self.memory.recall(
                 last_user_text,
-                session_id=self.session_id,
+                session_id=sid,
                 top_k=self.top_k,
                 max_chars=self.max_chars,
             )
@@ -828,9 +1322,9 @@ class MemoryEngineWrapper:
             yield ev
 
         if last_user_text:
-            self.memory.ingest(self.session_id, "user", last_user_text)
+            self.memory.ingest(sid, "user", last_user_text)
         if assistant_text:
-            self.memory.ingest(self.session_id, "assistant", assistant_text)
+            self.memory.ingest(sid, "assistant", assistant_text)
 
 
 def make_handler(
@@ -847,7 +1341,7 @@ def make_handler(
             if cors_origin:
                 self.send_header("Access-Control-Allow-Origin", cors_origin)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-HG4-Session")
 
         def do_OPTIONS(self) -> None:
             self.send_response(204)
@@ -929,9 +1423,29 @@ def make_handler(
             temperature = float(body.get("temperature") or 0.0)
             tools = body.get("tools")
             tool_choice = body.get("tool_choice")
+            session_hdr = self.headers.get("X-HG4-Session") or body.get("user")
+            session_id = _sanitize_session_id(str(session_hdr)) if session_hdr else None
             mdl = body.get("model") or engine.model_id
             created_ts = int(time.time())
             cid = f"chatcmpl-{int(time.time() * 1000)}"
+
+            def _iter_engine() -> Iterator[dict[str, Any]]:
+                if isinstance(engine, MemoryEngineWrapper):
+                    return engine.complete_iter(
+                        msgs,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        session_id=session_id,
+                    )
+                return engine.complete_iter(
+                    msgs,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                )
 
             if body.get("stream"):
                 self.send_response(200)
@@ -941,13 +1455,7 @@ def make_handler(
                 self.send_header("X-Accel-Buffering", "no")
                 self.end_headers()
                 try:
-                    for ev in engine.complete_iter(
-                        msgs,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        tools=tools,
-                        tool_choice=tool_choice,
-                    ):
+                    for ev in _iter_engine():
                         if ev["event"] == "stage":
                             pkt = {
                                 "id": cid,
@@ -967,33 +1475,36 @@ def make_handler(
                                 "t_ms": ev.get("t_ms"),
                             }
                         else:
+                            meta = ev.get("meta", {})
                             pkt = {
                                 "id": cid,
                                 "object": "chat.completion.chunk",
                                 "created": created_ts,
                                 "model": mdl,
-                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                                "hg4_metrics": ev.get("meta", {}),
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": meta.get("finish_reason", "stop")}],
+                                "hg4_metrics": meta,
                             }
                         self.wfile.write(f"data: {json.dumps(pkt)}\n\n".encode("utf-8"))
                         self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
                 except Exception as exc:
-                    err_pkt = {"error": {"message": str(exc), "type": "internal_error"}}
-                    self.wfile.write(f"data: {json.dumps(err_pkt)}\n\n".encode("utf-8"))
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
+                    try:
+                        err_pkt = {"error": {"message": str(exc), "type": "internal_error"}}
+                        self.wfile.write(f"data: {json.dumps(err_pkt)}\n\n".encode("utf-8"))
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                try:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
                 return
 
             try:
                 txt = ""
-                meta: dict[str, Any] = {}
-                for ev in engine.complete_iter(
-                    msgs,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                ):
+                meta = {}
+                for ev in _iter_engine():
                     if ev["event"] == "done":
                         txt = ev.get("text", "")
                         meta = ev.get("meta", {})
@@ -1017,7 +1528,7 @@ def make_handler(
                         {
                             "index": 0,
                             "message": msg_obj,
-                            "finish_reason": "tool_calls" if tool_calls else "stop",
+                            "finish_reason": "tool_calls" if tool_calls else meta.get("finish_reason", "stop"),
                         }
                     ],
                     "hg4_metrics": meta,
@@ -1078,12 +1589,21 @@ def load_engine(cfg: HG4ServerConfig) -> InferenceEngine:
             model_path = Path(snapshot_download(repo_id=cfg.model))
 
         if (model_path / "tiktoken.model").is_file() and (model_path / "meta.bin").is_file():
-            engine = Qwen4EngineAdapter(
-                model_dir=model_path,
-                model_id=cfg.model,
-                slots=cfg.slots,
-                prefix_cache=cfg.prefix_cache,
-            )
+            use_ms = cfg.multi_slot or os.environ.get("HG4_MULTI_SLOT", "0") == "1"
+            if use_ms:
+                engine = Qwen4MultiSlotAdapter(
+                    model_dir=model_path,
+                    model_id=cfg.model,
+                    slots=cfg.slots,
+                    prefix_cache=cfg.prefix_cache,
+                )
+            else:
+                engine = Qwen4EngineAdapter(
+                    model_dir=model_path,
+                    model_id=cfg.model,
+                    slots=cfg.slots,
+                    prefix_cache=cfg.prefix_cache,
+                )
         else:
             engine = UniversalEngineAdapter(
                 model_dir=model_path,

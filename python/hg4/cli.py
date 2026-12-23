@@ -69,6 +69,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             raw_cfg[k] = v
     if args.v2:
         raw_cfg["v2"] = True
+    if args.multi_slot:
+        raw_cfg["multi_slot"] = True
     if args.prefix_cache is not None:
         raw_cfg["prefix_cache"] = bool(args.prefix_cache)
     if args.mtp is not None:
@@ -164,6 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--memory-db", default=None, help="Optional SQLite FTS5 path for persistent >1M-token memory recall")
     p_serve.add_argument("--memory-dsn", default=None, help="Optional PostgreSQL DSN for multi-worker persistent memory recall")
     p_serve.add_argument("--v2", action="store_true", help="Use opt-in HG4 v2 Universal Runtime for .hg4 (HG4F v1) files")
+    p_serve.add_argument("--multi-slot", action="store_true", help="Enable continuous-batching multi-slot GPU scheduler for Qwen4-35B (greedy)")
     p_serve.add_argument("--workers", type=int, default=None, help="Number of independent queue workers (default: auto = 1 per GPU)")
     p_serve.add_argument("--kv-cap", type=int, default=None, help="Total KV pool cells per worker (default: 8192)")
     p_serve.add_argument("--default-max-tokens", type=int, default=None, help="Fallback max_tokens when omitted in request (default: 0 = natural EOS)")

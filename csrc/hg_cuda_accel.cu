@@ -10763,3 +10763,185 @@ extern "C" cudaStream_t hg_cuda_get_device_stream(int dev) {
 
 
 
+
+
+/* ===== Per-Slot Host-RAM KV + GDN Park / Restore (Shared Prefix + Unlimited Warm Sessions) ===== */
+extern "C" void *hg_engine_gpu_host_alloc(size_t bytes) {
+    if (bytes == 0u) return NULL;
+    void *ptr = NULL;
+    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        return NULL;
+    }
+    return ptr;
+}
+
+extern "C" void hg_engine_gpu_host_free(void *ptr) {
+    if (ptr) {
+        cudaFreeHost(ptr);
+    }
+}
+
+extern "C" size_t hg_engine_gpu_slot_state_bytes(void *raw_ctx, int max_len, int slot_stride) {
+    if (!raw_ctx || max_len <= 0 || slot_stride <= 0 || max_len > slot_stride) return 0u;
+    hg_engine_gpu_ctx_t *C = (hg_engine_gpu_ctx_t *)raw_ctx;
+    if (C->n_stages > 1) return 0u;
+    size_t tot = 0u;
+    for (int l = 0; l < C->n_layers; l++) {
+        const dev_hg_layer_t *L = &C->layers[l];
+        if (L->d_rec_state)     tot += (L->rec_elems_per_slot * sizeof(float) + 255u) & ~255u;
+        if (L->d_conv_hist)     tot += (L->conv_elems_per_slot * sizeof(float) + 255u) & ~255u;
+        if (L->d_ple_conv_hist) tot += (L->ple_hist_elems_per_slot * sizeof(float) + 255u) & ~255u;
+        if (L->seq_kind == HG_SEQ_GQA && L->d_k_cache && L->d_v_cache) {
+            size_t kv_dim = (size_t)L->n_kv_heads * L->head_dim;
+            size_t kv_b = (size_t)max_len * kv_dim * sizeof(uint16_t);
+            tot += 2u * ((kv_b + 255u) & ~255u);
+        }
+        if (L->has_qsa_indexer && L->d_qsa_tail && L->d_qsa_k_comp) {
+            size_t tail_b = (size_t)L->qsa_compress_ratio * L->qsa_head_dim * sizeof(float);
+            uint32_t cr = L->qsa_compress_ratio > 0u ? L->qsa_compress_ratio : 4u;
+            size_t copy_g = ((size_t)max_len + cr - 1u) / cr;
+            if (copy_g > L->qsa_max_groups) copy_g = L->qsa_max_groups;
+            size_t comp_b = copy_g * L->qsa_head_dim * sizeof(uint16_t);
+            tot += ((tail_b + 255u) & ~255u) + ((comp_b + 255u) & ~255u);
+        }
+    }
+    tot += (sizeof(int) + 255u) & ~255u; /* slot rope delta */
+    return tot;
+}
+
+extern "C" int hg_engine_gpu_save_slot_host(
+    void *raw_ctx, int slot, int len, int slot_stride, void *host_buf, size_t cap
+) {
+    if (!raw_ctx || !host_buf || slot < 0 || len <= 0 || slot_stride <= 0 || len > slot_stride) return 0;
+    hg_engine_gpu_ctx_t *C = (hg_engine_gpu_ctx_t *)raw_ctx;
+    if (C->n_stages > 1 || slot >= C->max_slots) return 0;
+    if ((size_t)(slot + 1) * (size_t)slot_stride > (size_t)C->max_seq) return 0;
+    size_t need = hg_engine_gpu_slot_state_bytes(raw_ctx, len, slot_stride);
+    if (need == 0u || cap < need) return 0;
+
+    int dev = C->dev;
+    pthread_mutex_lock(&g_dev_mu[dev]);
+    cudaSetDevice(dev);
+    cudaStream_t st = g_st[dev];
+    uint8_t *dst = (uint8_t *)host_buf;
+    size_t off = 0u;
+
+    for (int l = 0; l < C->n_layers; l++) {
+        dev_hg_layer_t *L = &C->layers[l];
+        if (L->d_rec_state) {
+            size_t nb = L->rec_elems_per_slot * sizeof(float);
+            cudaMemcpyAsync(dst + off, L->d_rec_state + (size_t)slot * L->rec_elems_per_slot, nb, cudaMemcpyDeviceToHost, st);
+            off += (nb + 255u) & ~255u;
+        }
+        if (L->d_conv_hist) {
+            size_t nb = L->conv_elems_per_slot * sizeof(float);
+            cudaMemcpyAsync(dst + off, L->d_conv_hist + (size_t)slot * L->conv_elems_per_slot, nb, cudaMemcpyDeviceToHost, st);
+            off += (nb + 255u) & ~255u;
+        }
+        if (L->d_ple_conv_hist) {
+            size_t nb = L->ple_hist_elems_per_slot * sizeof(float);
+            cudaMemcpyAsync(dst + off, L->d_ple_conv_hist + (size_t)slot * L->ple_hist_elems_per_slot, nb, cudaMemcpyDeviceToHost, st);
+            off += (nb + 255u) & ~255u;
+        }
+        if (L->seq_kind == HG_SEQ_GQA && L->d_k_cache && L->d_v_cache) {
+            size_t kv_dim = (size_t)L->n_kv_heads * L->head_dim;
+            size_t kv_off = (size_t)slot * (size_t)slot_stride * kv_dim;
+            size_t kv_b = (size_t)len * kv_dim * sizeof(uint16_t);
+            cudaMemcpyAsync(dst + off, L->d_k_cache + kv_off, kv_b, cudaMemcpyDeviceToHost, st);
+            off += (kv_b + 255u) & ~255u;
+            cudaMemcpyAsync(dst + off, L->d_v_cache + kv_off, kv_b, cudaMemcpyDeviceToHost, st);
+            off += (kv_b + 255u) & ~255u;
+        }
+        if (L->has_qsa_indexer && L->d_qsa_tail && L->d_qsa_k_comp) {
+            size_t tail_elems = (size_t)L->qsa_compress_ratio * L->qsa_head_dim;
+            size_t tail_b = tail_elems * sizeof(float);
+            cudaMemcpyAsync(dst + off, L->d_qsa_tail + (size_t)slot * tail_elems, tail_b, cudaMemcpyDeviceToHost, st);
+            off += (tail_b + 255u) & ~255u;
+            uint32_t cr = L->qsa_compress_ratio > 0u ? L->qsa_compress_ratio : 4u;
+            size_t copy_g = ((size_t)len + cr - 1u) / cr;
+            if (copy_g > L->qsa_max_groups) copy_g = L->qsa_max_groups;
+            size_t comp_b = copy_g * L->qsa_head_dim * sizeof(uint16_t);
+            if (comp_b > 0u) {
+                cudaMemcpyAsync(dst + off, L->d_qsa_k_comp + (size_t)slot * L->qsa_max_groups * L->qsa_head_dim, comp_b, cudaMemcpyDeviceToHost, st);
+            }
+            off += (comp_b + 255u) & ~255u;
+        }
+    }
+    if (C->d_slot_rope_delta) {
+        cudaMemcpyAsync(dst + off, C->d_slot_rope_delta + slot, sizeof(int), cudaMemcpyDeviceToHost, st);
+    } else {
+        *(int *)(dst + off) = 0;
+    }
+    int ok = (cudaStreamSynchronize(st) == cudaSuccess) ? 1 : 0;
+    if (!ok) cudaGetLastError();
+    pthread_mutex_unlock(&g_dev_mu[dev]);
+    return ok;
+}
+
+extern "C" int hg_engine_gpu_restore_slot_host(
+    void *raw_ctx, int slot, int len, int slot_stride, const void *host_buf, size_t cap
+) {
+    if (!raw_ctx || !host_buf || slot < 0 || len <= 0 || slot_stride <= 0 || len > slot_stride) return 0;
+    hg_engine_gpu_ctx_t *C = (hg_engine_gpu_ctx_t *)raw_ctx;
+    if (C->n_stages > 1 || slot >= C->max_slots) return 0;
+    if ((size_t)(slot + 1) * (size_t)slot_stride > (size_t)C->max_seq) return 0;
+    size_t need = hg_engine_gpu_slot_state_bytes(raw_ctx, len, slot_stride);
+    if (need == 0u || cap < need) return 0;
+
+    int dev = C->dev;
+    pthread_mutex_lock(&g_dev_mu[dev]);
+    cudaSetDevice(dev);
+    cudaStream_t st = g_st[dev];
+    const uint8_t *src = (const uint8_t *)host_buf;
+    size_t off = 0u;
+
+    for (int l = 0; l < C->n_layers; l++) {
+        dev_hg_layer_t *L = &C->layers[l];
+        if (L->d_rec_state) {
+            size_t nb = L->rec_elems_per_slot * sizeof(float);
+            cudaMemcpyAsync(L->d_rec_state + (size_t)slot * L->rec_elems_per_slot, src + off, nb, cudaMemcpyHostToDevice, st);
+            off += (nb + 255u) & ~255u;
+        }
+        if (L->d_conv_hist) {
+            size_t nb = L->conv_elems_per_slot * sizeof(float);
+            cudaMemcpyAsync(L->d_conv_hist + (size_t)slot * L->conv_elems_per_slot, src + off, nb, cudaMemcpyHostToDevice, st);
+            off += (nb + 255u) & ~255u;
+        }
+        if (L->d_ple_conv_hist) {
+            size_t nb = L->ple_hist_elems_per_slot * sizeof(float);
+            cudaMemcpyAsync(L->d_ple_conv_hist + (size_t)slot * L->ple_hist_elems_per_slot, src + off, nb, cudaMemcpyHostToDevice, st);
+            off += (nb + 255u) & ~255u;
+        }
+        if (L->seq_kind == HG_SEQ_GQA && L->d_k_cache && L->d_v_cache) {
+            size_t kv_dim = (size_t)L->n_kv_heads * L->head_dim;
+            size_t kv_off = (size_t)slot * (size_t)slot_stride * kv_dim;
+            size_t kv_b = (size_t)len * kv_dim * sizeof(uint16_t);
+            cudaMemcpyAsync(L->d_k_cache + kv_off, src + off, kv_b, cudaMemcpyHostToDevice, st);
+            off += (kv_b + 255u) & ~255u;
+            cudaMemcpyAsync(L->d_v_cache + kv_off, src + off, kv_b, cudaMemcpyHostToDevice, st);
+            off += (kv_b + 255u) & ~255u;
+        }
+        if (L->has_qsa_indexer && L->d_qsa_tail && L->d_qsa_k_comp) {
+            size_t tail_elems = (size_t)L->qsa_compress_ratio * L->qsa_head_dim;
+            size_t tail_b = tail_elems * sizeof(float);
+            cudaMemcpyAsync(L->d_qsa_tail + (size_t)slot * tail_elems, src + off, tail_b, cudaMemcpyHostToDevice, st);
+            off += (tail_b + 255u) & ~255u;
+            uint32_t cr = L->qsa_compress_ratio > 0u ? L->qsa_compress_ratio : 4u;
+            size_t copy_g = ((size_t)len + cr - 1u) / cr;
+            if (copy_g > L->qsa_max_groups) copy_g = L->qsa_max_groups;
+            size_t comp_b = copy_g * L->qsa_head_dim * sizeof(uint16_t);
+            if (comp_b > 0u) {
+                cudaMemcpyAsync(L->d_qsa_k_comp + (size_t)slot * L->qsa_max_groups * L->qsa_head_dim, src + off, comp_b, cudaMemcpyHostToDevice, st);
+            }
+            off += (comp_b + 255u) & ~255u;
+        }
+    }
+    if (C->d_slot_rope_delta) {
+        cudaMemcpyAsync(C->d_slot_rope_delta + slot, src + off, sizeof(int), cudaMemcpyHostToDevice, st);
+    }
+    int ok = (cudaStreamSynchronize(st) == cudaSuccess) ? 1 : 0;
+    if (!ok) cudaGetLastError();
+    pthread_mutex_unlock(&g_dev_mu[dev]);
+    return ok;
+}
