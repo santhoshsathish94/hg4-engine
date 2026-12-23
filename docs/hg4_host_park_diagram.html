@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HG4 Multi-Agent Queue &amp; Host-RAM Session Parking</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --card-alt: #0f172a; --border: #334155;
+      --fg: #f8fafc; --muted: #94a3b8; --primary: #38bdf8; --primary-fg: #082f49;
+      --ram: #a78bfa; --ok: #34d399;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc; --card: #ffffff; --card-alt: #f1f5f9; --border: #cbd5e1;
+        --fg: #0f172a; --muted: #475569; --primary: #0284c7; --primary-fg: #ffffff;
+        --ram: #7c3aed; --ok: #059669;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px 16px; background: var(--bg); color: var(--fg); font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; line-height: 1.45; }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    .header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 18px; }
+    h1 { font-size: 18px; margin: 0; }
+    .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .btns { display: flex; flex-wrap: wrap; gap: 6px; }
+    button { background: var(--card); color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer; font-weight: 500; }
+    button.active { border-color: var(--primary); color: var(--primary); font-weight: 700; }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+    .col-stack { display: flex; flex-direction: column; gap: 12px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; transition: opacity 0.15s, border-color 0.15s; }
+    .card.hi { border-color: var(--primary); }
+    .card.dim { opacity: 0.32; }
+    .card-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 700; margin-bottom: 10px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .ok { color: var(--ok); font-weight: 600; }
+    .primary { color: var(--primary); }
+    .ram { color: var(--ram); }
+    .agents { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 10px; }
+    .chip { background: var(--card-alt); border: 1px solid var(--border); border-radius: 5px; text-align: center; padding: 4px 0; font-family: ui-monospace, monospace; font-size: 12px; }
+    .slots { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 10px; }
+    .slot { background: var(--primary); color: var(--primary-fg); border-radius: 6px; text-align: center; padding: 7px 0; font-family: ui-monospace, monospace; font-size: 12px; font-weight: 700; }
+    .bar { height: 10px; border-radius: 5px; background: var(--card-alt); border: 1px solid var(--border); overflow: hidden; margin: 8px 0; }
+    .bar > div { height: 100%; width: 12%; background: var(--ram); }
+    .bullets { margin: 8px 0; padding-left: 16px; color: var(--muted); font-size: 12px; }
+    .bullets li { margin-bottom: 4px; }
+    .foot { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 8px; font-size: 12px; }
+    .caption { margin-top: 14px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 13px; color: var(--muted); }
+    .metrics { margin-top: 12px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 720px) { .metrics { grid-template-columns: repeat(2, 1fr); } }
+    .metric { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px; text-align: center; }
+    .metric .lbl { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+    .metric .val { font-family: ui-monospace, monospace; font-size: 13px; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <h1>HG4 Multi-Agent Queue &amp; Host-RAM Session Parking</h1>
+        <div class="sub">Qwen4-35B-A3B-HG4 on 1&times; RTX 3090 ($0.20/hr on-demand) &middot; feat/qwen4-multislot-scheduler</div>
+      </div>
+      <div class="btns" id="controls">
+        <button data-step="0" class="active">All</button>
+        <button data-step="1">1. Queue</button>
+        <button data-step="2">2. Restore</button>
+        <button data-step="3">3. 4-Slot GPU</button>
+        <button data-step="4">4. Park &amp; Tools</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div id="box-k3" class="card">
+        <div class="card-head"><span>1. k3 Hub &amp; Agents</span><span class="mono muted">N = 1..32</span></div>
+        <div class="agents">
+          <div class="chip">A1</div><div class="chip">A2</div><div class="chip">&hellip;</div><div class="chip">A32</div>
+        </div>
+        <ul class="bullets">
+          <li>Unique <span class="mono" style="color:var(--fg)">session_id</span> per agent</li>
+          <li>Deterministic <span class="mono">0B</span> tools (<span class="mono">alphafill-qc</span>)</li>
+          <li>Shared SQLite WAL + graph memory</li>
+        </ul>
+        <div class="foot mono ok">$0 GPU / token for tools</div>
+      </div>
+
+      <div class="col-stack">
+        <div id="box-sched" class="card">
+          <div class="card-head"><span>2. Clubbed Queue</span><span class="mono primary">hg4/server.py</span></div>
+          <div class="muted">Matches <span class="mono" style="color:var(--fg)">session_id</span> &amp; static prefix; fills <span class="mono" style="color:var(--fg)">4.00/4.00</span> batch slots continuously (no wave barriers).</div>
+          <div class="foot mono muted">park_end = L - len(asst_hdr)</div>
+        </div>
+        <div id="box-ram" class="card" style="flex:1">
+          <div class="card-head"><span>4. Pinned Host RAM</span><span class="mono ram">max = 32</span></div>
+          <div class="muted mono" style="display:flex;justify-content:space-between;">
+            <span>Restore <strong style="color:var(--fg)">3.4&ndash;3.6 ms</strong></span>
+            <span>Save <strong style="color:var(--fg)">4.3&ndash;4.5 ms</strong></span>
+          </div>
+          <div class="bar"><div title="~3-4 GB of 168 GiB free RAM"></div></div>
+          <div class="muted mono">~106&ndash;142 MB/agent &middot; <span class="ok">100% T2/T3 hit</span></div>
+        </div>
+      </div>
+
+      <div id="box-gpu" class="card">
+        <div class="card-head"><span>3. RTX 3090 VRAM</span><span class="mono primary">$0.20/hr</span></div>
+        <div class="slots">
+          <div class="slot">Slot 0</div><div class="slot">Slot 1</div>
+          <div class="slot">Slot 2</div><div class="slot">Slot 3</div>
+        </div>
+        <ul class="bullets">
+          <li><span class="mono" style="color:var(--fg)">Qwen4-35B-HG4</span> (30 GDN + 10 GQA)</li>
+          <li>KV <span class="mono" style="color:var(--fg)">20 KB/tok</span> &middot; GDN <span class="mono" style="color:var(--fg)">60 MB/slot</span></li>
+          <li>Flat <span class="mono" style="color:var(--fg)">22,768 / 24,576 MiB</span></li>
+        </ul>
+        <div class="foot mono muted">Killed when done = <span class="ok">$0/hr idle</span></div>
+      </div>
+    </div>
+
+    <div id="caption" class="caption"></div>
+
+    <div class="metrics">
+      <div class="metric"><div class="lbl">N = 16 Pilot</div><div class="val">16/16 &middot; 52.4s</div></div>
+      <div class="metric"><div class="lbl">N = 32 Pilot</div><div class="val">96/96 turns &middot; 107.1s</div></div>
+      <div class="metric"><div class="lbl">GPU Util (mean / max)</div><div class="val">63.1% / 100%</div></div>
+      <div class="metric"><div class="lbl">Host RAM &Delta; (N=32)</div><div class="val">+147 MiB</div></div>
+    </div>
+  </div>
+
+  <script>
+    const boxes = {
+      k3: document.getElementById('box-k3'),
+      sched: document.getElementById('box-sched'),
+      ram: document.getElementById('box-ram'),
+      gpu: document.getElementById('box-gpu'),
+    };
+    const caption = document.getElementById('caption');
+    const btns = document.querySelectorAll('#controls button');
+    const states = {
+      0: { hi: ['k3', 'sched', 'ram', 'gpu'], text: 'Full loop: Up to 32 interleaved agents on k3 share 4 live GPU decode slots on 1\u00d7 RTX 3090. Idle sessions park KV+GDN state in pinned Host RAM (zero VRAM growth, 100% Turn 2/3 cache hit). Click steps 1\u20134 to inspect each stage.' },
+      1: { hi: ['k3', 'sched'], text: 'Step 1 \u2014 Arrive & Queue: Up to 32 k3 agents send HTTP requests with unique session_ids and a byte-static system prefix into hg4/server.py.' },
+      2: { hi: ['ram', 'sched', 'gpu'], text: 'Step 2 \u2014 Restore KV+GDN: If parked in Host RAM, hg_engine_gpu_restore_slot_host copies the ~106\u2013142 MB state back into a free GPU slot in 3.4\u20133.6 ms (skipping full prefill).' },
+      3: { hi: ['gpu', 'sched'], text: 'Step 3 \u2014 4-Slot Clubbed Decode: All 4 active GPU slots share Qwen4-35B-HG4 weights in flat 22,768 MiB VRAM (4.00/4.00 batch fill, 63.1% mean GPU util, 252 W mean power at N=32).' },
+      4: { hi: ['ram', 'k3'], text: 'Step 4 \u2014 Park & Run k3 Tools: At the assistant header boundary (L - len(asst_hdr)), the updated KV+GDN state saves back to Host RAM in 4.3\u20134.5 ms so another waiting agent takes the slot immediately while this agent runs 0B CPU tools on k3.' },
+    };
+    function setStep(s) {
+      const st = states[s];
+      Object.entries(boxes).forEach(([k, el]) => {
+        const active = st.hi.includes(k);
+        el.classList.toggle('dim', !active);
+        el.classList.toggle('hi', active && s !== 0);
+      });
+      caption.textContent = st.text;
+      btns.forEach(b => b.classList.toggle('active', parseInt(b.dataset.step, 10) === s));
+    }
+    btns.forEach(b => b.addEventListener('click', () => setStep(parseInt(b.dataset.step, 10))));
+    setStep(0);
+  </script>
+</body>
+</html>

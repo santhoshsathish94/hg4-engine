@@ -20,25 +20,15 @@ Keeping all `32` agents' KV+GDN states in VRAM would OOM or starve context lengt
 
 ## 2. Lifecycle (3-Tier Flow)
 
-```text
-  k3 / Client Agents (N = 1 .. 32, unique session_id)
-                │
-                ▼  HTTP /v1/chat/completions (shared system prefix + tool turns)
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │ hg4/server.py  (Multi-Slot Clubbed Scheduler, slots = 4)            │
-  │                                                                     │
-  │   1. Match session_id / byte-static prefix                          │
-  │   2. If parked in Host RAM ──► restore KV + GDN  (3.4–3.6 ms med)   │
-  │   3. Club up to 4 active requests into shared-weight GPU waves      │
-  │   4. At assistant turn boundary (park_end = L - len(asst_hdr)):     │
-  │      park updated KV + GDN ──► pinned Host RAM  (4.3–4.5 ms med)    │
-  └─────────────────────────────────────────────────────────────────────┘
-                │                                    ▲
-                ▼                                    │
-    RTX 3090 VRAM (fixed 22.2 GiB)         Host RAM Pool (max = 32)
-    · 4 live decode slots                  · ~106–142 MB / session
-    · Qwen4-35B-A3B-HG4 weights            · ~3.0–4.0 GB for 28 parked
-    · Zero VRAM growth across N=1..32      · System prefixes pinned too
+> **Interactive view:** open [`docs/hg4_host_park_diagram.html`](docs/hg4_host_park_diagram.html) locally (or via any HTML preview) to step interactively through **Queue → Restore → 4-Slot GPU → Park & Tools**.
+
+```mermaid
+flowchart LR
+    A["k3 Hub and Agents (N = 1..32)\nUnique session_id + 0B Tools"] -->|"1. HTTP /v1/chat/completions"| S["Clubbed Queue (hg4/server.py)\nMatches session_id and static prefix"]
+    S -->|"3. Fill 4.00/4.00 batch slots"| G["RTX 3090 VRAM (Flat 22.2 GiB)\nSlot 0 | Slot 1 | Slot 2 | Slot 3\nQwen4-35B-HG4 ($0.20/hr on-demand)"]
+    G -->|"4. Save KV+GDN (4.3-4.5 ms)\npark_end = L - len(asst_hdr)"| R["Pinned Host RAM (max = 32)\n~106-142 MB/agent | 100% T2/T3 hit"]
+    R -->|"2. Restore KV+GDN (3.4-3.6 ms)"| G
+    R -.->|"Agent waits while running 0B tools"| A
 ```
 
 ### Runtime Flags & Environment
