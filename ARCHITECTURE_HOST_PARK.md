@@ -23,12 +23,12 @@ Keeping all `32` agents' KV+GDN states in VRAM would OOM or starve context lengt
 > **Interactive view:** open [`docs/hg4_host_park_diagram.html`](docs/hg4_host_park_diagram.html) locally (or via any HTML preview) to step interactively through **Queue → Restore → 4-Slot GPU → Park & Tools**.
 
 ```mermaid
-flowchart LR
-    A["k3 Hub and Agents (N = 1..32)\nUnique session_id + 0B Tools"] -->|"1. HTTP /v1/chat/completions"| S["Clubbed Queue (hg4/server.py)\nMatches session_id and static prefix"]
-    S -->|"3. Fill 4.00/4.00 batch slots"| G["RTX 3090 VRAM (Flat 22.2 GiB)\nSlot 0 | Slot 1 | Slot 2 | Slot 3\nQwen4-35B-HG4 ($0.20/hr on-demand)"]
-    G -->|"4. Save KV+GDN (4.3-4.5 ms)\npark_end = L - len(asst_hdr)"| R["Pinned Host RAM (max = 32)\n~106-142 MB/agent | 100% T2/T3 hit"]
-    R -->|"2. Restore KV+GDN (3.4-3.6 ms)"| G
-    R -.->|"Agent waits while running 0B tools"| A
+flowchart TD
+    A["k3 Hub and Agents (N = 1..32)\nUnique session_id + 0B Tools ($0 GPU)"] -->|"1. HTTP request + static prefix"| S["Clubbed Queue (hg4/server.py)\nFills 4.00/4.00 batch slots"]
+    S -->|"3. Active wave"| G["RTX 3090 VRAM (Flat 22.2 GiB)\nSlot 0 | Slot 1 | Slot 2 | Slot 3\nQwen4-35B-HG4 ($0.20/hr on-demand)"]
+    G -->|"4. Save (4.3-4.5 ms)"| R["Pinned Host RAM (max = 32)\n~106-142 MB/agent | 100% T2/T3 hit"]
+    R -->|"2. Restore (3.4-3.6 ms)"| G
+    R -.->|"Waits during k3 tools"| A
 ```
 
 ### Runtime Flags & Environment
