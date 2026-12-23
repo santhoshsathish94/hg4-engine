@@ -3131,3 +3131,22 @@ Q4_API int qwen4_hg4_reload_conscience_lora(const char *clv_bin, float *out_scal
     return hg_cuda_dispatch_engine_reload_conscience_lora(g_q4.gpu_ctx, clv_bin, out_scale);
 }
 
+
+Q4_API void *qwen4_hg4_host_alloc(size_t bytes) {
+    return hg_cuda_dispatch_engine_host_alloc(bytes);
+}
+Q4_API void qwen4_hg4_host_free(void *ptr) {
+    hg_cuda_dispatch_engine_host_free(ptr);
+}
+Q4_API size_t qwen4_hg4_slot_state_bytes(int max_len, int slot_stride) {
+    if (!g_q4.ready || !g_q4.gpu_ctx) return 0u;
+    return hg_cuda_dispatch_engine_slot_state_bytes(g_q4.gpu_ctx, max_len, slot_stride);
+}
+Q4_API int qwen4_hg4_save_slot_host(int slot, int len, int slot_stride, void *buf, size_t cap) {
+    if (!g_q4.ready || !g_q4.gpu_ctx) return 0;
+    return hg_cuda_dispatch_engine_save_slot_host(g_q4.gpu_ctx, slot, len, slot_stride, buf, cap);
+}
+Q4_API int qwen4_hg4_restore_slot_host(int slot, int len, int slot_stride, const void *buf, size_t cap) {
+    if (!g_q4.ready || !g_q4.gpu_ctx) return 0;
+    return hg_cuda_dispatch_engine_restore_slot_host(g_q4.gpu_ctx, slot, len, slot_stride, buf, cap);
+}
