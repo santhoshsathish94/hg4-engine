@@ -1,0 +1,12 @@
+.git
+.github
+build
+tests
+docs
+hf-space
+**/__pycache__
+**/*.pyc
+*.hg4
+*.safetensors
+*.pt
+*.npz
