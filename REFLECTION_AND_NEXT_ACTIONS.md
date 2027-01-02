@@ -9,7 +9,7 @@
 ## 1. End-to-End Summary of Today
 
 Today covered four major milestones:
-1. **Launched standalone `santhoshtharikha/hg4-engine`** with GitHub Actions CI, GHCR `:cuda`, Hugging Face Space (`hg4-my-repo`), verified 3-way RTX 3090 head-to-head benchmarks (`hg4-engine` vs. `llama.cpp` vs. `vLLM`), `7.3M`-token `python/cpython` + PostgreSQL persistent memory benchmark, and `clover-framework` PR #99 merged.
+1. **Launched standalone `cloverone/hg4-engine`** with GitHub Actions CI, GHCR `:cuda`, Hugging Face Space (`hg4-my-repo`), verified 3-way RTX 3090 head-to-head benchmarks (`hg4-engine` vs. `llama.cpp` vs. `vLLM`), `7.3M`-token `python/cpython` + PostgreSQL persistent memory benchmark, and `clover-framework` PR #99 merged.
 2. **Converted & ran `DeepSeek-V4.1-Flash-1214` (`763B`) live on `1× 8× RTX 3090`** (`475 GiB → 142.2 GiB` GPU weights, `56.88 tok/s` `B=4`, `5/5` completed deterministic accuracy tasks, raw JSON logs committed in `bench/verified/`, published publicly to Hugging Face).
 3. **Studied `llama.cpp` and built the `HG4 v2` Universal Runtime (`csrc/v2/`)**: 4 frozen C11 headers (`hg4_format.h`, `hg4_backend.h`, `hg4_pool.h`, `hg4_graph.h`), CPU + CUDA backends, 64-slot unified hybrid KV pool, declarative `arch/llama.c` (106 lines), and ASAN-verified E2E tests.
 4. **Proved `HG4 v2` on real RTX 3090 silicon** across **3 distinct model families** with one `libhg4_v2.so` binary:

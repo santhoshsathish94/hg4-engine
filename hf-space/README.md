@@ -16,4 +16,4 @@ suggested_hardware: cpu-upgrade
 
 Convert any supported Hugging Face safetensors model into **HG4-16R** format directly into your own Hugging Face account (`<your-username>/<model>-HG4`) with zero local GPU or server required.
 
-Powered by [`hg4-engine`](https://github.com/santhoshtharikha/hg4-engine) (`libhg4_fast_packer.so`).
+Powered by [`hg4-engine`](https://github.com/cloverone/hg4-engine) (`libhg4_fast_packer.so`).

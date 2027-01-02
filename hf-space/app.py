@@ -201,7 +201,7 @@ tags:
 
 ## Serve in 1 Line
 
-Powered by [hg4-engine](https://github.com/santhoshtharikha/hg4-engine):
+Powered by [hg4-engine](https://github.com/cloverone/hg4-engine):
 
 ```bash
 hg4 serve {target_repo} --port 8080
@@ -461,7 +461,7 @@ with gr.Blocks(title="HG4 My Repo") as demo:
         "# HG4 My Repo — 1-Click Zero-Server HG4-16R Converter\n"
         "Sign in with your Hugging Face account, enter a supported model repo, and stream-convert it "
         "directly to `<your-username>/<model>-HG4` without touching local disk or GPU.\n\n"
-        "Powered by [hg4-engine](https://github.com/santhoshtharikha/hg4-engine)."
+        "Powered by [hg4-engine](https://github.com/cloverone/hg4-engine)."
     )
     with gr.Row():
         login_btn = gr.LoginButton()
