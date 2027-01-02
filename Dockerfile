@@ -20,7 +20,7 @@ FROM nvidia/cuda:12.6.3-base-ubuntu24.04
 
 LABEL org.opencontainers.image.title="hg4-engine" \
       org.opencontainers.image.description="Native C11 + CUDA Hadamard-Grouped (HG4-16R) inference engine with continuous batching and OpenAI-compatible SSE server" \
-      org.opencontainers.image.source="https://github.com/santhoshsathish94/hg4-engine" \
+      org.opencontainers.image.source="https://github.com/cloverone/hg4-engine" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ENV DEBIAN_FRONTEND=noninteractive \

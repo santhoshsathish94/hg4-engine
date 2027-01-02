@@ -5,7 +5,7 @@ Build one clean, native C11 universal runtime (`csrc/v2/`, `libhg4_v2.so`) with 
 
 ## Current Verified State
 - **Phase 1 (`v1` Standalone Launch) — SHIPPED:**
-  - Public repo `santhoshsathish94/hg4-engine`, CI + GHCR `:cuda`, `hg4-my-repo` HF Space, 3-way RTX 3090 head-to-head (`119.9 tok/s` Split-K MTP, `483/967 tok/s` 32/64-slot), `7.3M`-token PostgreSQL memory benchmark, and `DeepSeek-V4.1-Flash-1214` (`763B`) live on `1× 8× RTX 3090` (`56.88 tok/s` B=4, `5/5` accuracy).
+  - Public repo `cloverone/hg4-engine`, CI + GHCR `:cuda`, `hg4-my-repo` HF Space, 3-way RTX 3090 head-to-head (`119.9 tok/s` Split-K MTP, `483/967 tok/s` 32/64-slot), `7.3M`-token PostgreSQL memory benchmark, and `DeepSeek-V4.1-Flash-1214` (`763B`) live on `1× 8× RTX 3090` (`56.88 tok/s` B=4, `5/5` accuracy).
 - **Phase 2 (`HG4 v2` Universal Runtime) — Gates `N = 1` & `N = 10` PASSED:**
   - 4 frozen C11 headers (`csrc/v2/hg4_{format,backend,pool,graph}.h`) + `arch/llama.c` (106 lines).
   - Proven live on RTX 3090 across **3 distinct model families** with one binary: `Llama-3.1-8B` (`131.0 tok/s`, bit-identical CUDA Graphs + `118.34 tok/s` 2-GPU P2P + 10-slot zero-copy `seq_cp`), `Mistral-Small-3.2-24B` (`52.98 tok/s`), and `Goedel-Prover-V2-32B` (`Qwen3` 64L, `35.76 tok/s`).
