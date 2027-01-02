@@ -1,7 +1,7 @@
 # TODO.md — HG4 Engine (Phase 2: HG4 v2 Universal Runtime, Turtle Cycles)
 
 ## Phase 1 (Standalone v1 Launch) — Complete
-- [x] **1. `v1-launch`** — Standalone `santhoshsathish94/hg4-engine`, CI, GHCR `:cuda`, `hg4-my-repo` Space, 3-way RTX 3090 benchmarks, 7.3M-token PostgreSQL benchmark, and `DeepSeek-V4.1-Flash-1214` (763B) on 8× RTX 3090.
+- [x] **1. `v1-launch`** — Standalone `santhoshtharikha/hg4-engine`, CI, GHCR `:cuda`, `hg4-my-repo` Space, 3-way RTX 3090 benchmarks, 7.3M-token PostgreSQL benchmark, and `DeepSeek-V4.1-Flash-1214` (763B) on 8× RTX 3090.
 
 ## Phase 2 (`HG4 v2` Universal Runtime — Prerequisite-Gated Turtle Cycles)
 - [x] **2. `v2-core-gates`** — Frozen 4 C11 headers (`csrc/v2/`), Gate `N = 1` (`Llama-3.1-8B` 131 tok/s bit-identical CUDA Graphs), Gate `N = 10` (2-GPU P2P + 10-slot `seq_cp`), plus `Mistral-3.2-24B` & `Goedel-Prover-32B (Qwen3)`.

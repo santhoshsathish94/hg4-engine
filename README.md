@@ -33,7 +33,7 @@ While standard serving requires multi-node H100/H200 clusters (`$25–$50/hr`) f
 ## Quickstart
 
 ```bash
-git clone https://github.com/santhoshsathish94/hg4-engine.git && cd hg4-engine
+git clone https://github.com/santhoshtharikha/hg4-engine.git && cd hg4-engine
 make cuda && pip install -e .
 hg4 serve <any-hg4-model-repo> --port 8080
 ```
@@ -41,7 +41,7 @@ hg4 serve <any-hg4-model-repo> --port 8080
 Or run directly with Docker (NVIDIA Container Toolkit required; `ENTRYPOINT` is already `hg4`):
 
 ```bash
-docker run --gpus all -p 8080:8080 ghcr.io/santhoshsathish94/hg4-engine:cuda serve <any-hg4-model-repo> --host 0.0.0.0 --port 8080
+docker run --gpus all -p 8080:8080 ghcr.io/santhoshtharikha/hg4-engine:cuda serve <any-hg4-model-repo> --host 0.0.0.0 --port 8080
 ```
 
 Convert any supported BF16 Hugging Face model locally (`--verify` checks round-trip cosine similarity):
